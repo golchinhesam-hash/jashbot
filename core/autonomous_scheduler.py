@@ -3,6 +3,13 @@
 Autonomous Signal Scheduler
 سیستم خودکار اسکن و ارسال سیگنال
 بدون نیاز به /start یا هیچ دستوری
+
+بهبود‌ها:
+- اسکن همزمان با ThreadPoolExecutor (سریع‌تر)
+- اولویت‌بندی ارزها بر اساس حجم
+- فاصله اسکن تطبیقی (سریع‌تر هنگام نوسان بالا)
+- ریکاوری با exponential backoff
+- ردیابی کیفیت سیگنال
 """
 
 import logging
@@ -10,6 +17,7 @@ import time
 import threading
 import traceback
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +25,11 @@ logger = logging.getLogger(__name__)
 class AutonomousScheduler:
     """
     زمان‌بند خودکار برای اسکن بازار و ارسال سیگنال
-    - اسکن دوره‌ای هر 8 دقیقه
-    - بررسی سلامت بات هر 1 دقیقه
-    - ریکاوری خودکار از خطا
+    - اسکن دوره‌ای (پیش‌فرض 8 دقیقه، تطبیقی)
+    - اسکن همزمان با ThreadPool
+    - اولویت: ارزهای با حجم بالا اول اسکن میشن
+    - بررسی سلامت هر 60 ثانیه
+    - ریکاوری خودکار با exponential backoff
     """
 
     def __init__(self, engine, market, telegram_sender):
@@ -35,6 +45,21 @@ class AutonomousScheduler:
         self.signal_count = 0
         self.error_count = 0
         self.consecutive_errors = 0
+        self.backoff_seconds = 60  # Initial backoff
+
+        # Adaptive scan interval
+        self.adaptive_interval = None
+        self.last_volatility = "normal"
+
+        # Signal quality tracking
+        self.signal_history_log = []  # Last 50 signals for analysis
+        self.max_history = 50
+
+        # Top symbols cache (refreshed each scan)
+        self.top_symbols = []
+
+        # Thread pool for concurrent scanning
+        self.max_workers = 8  # Concurrent API calls
 
     def start(self):
         """شروع سیستم خودکار - بدون نیاز به هیچ دستوری"""
@@ -43,7 +68,7 @@ class AutonomousScheduler:
             return
 
         self.running = True
-        logger.info("🚀 شروع سیستم خودکار - Autonomous Mode Activated")
+        logger.info("🚀 شروع سیستم خودکار - Autonomous Mode Activated (Enhanced)")
 
         # ارسال پیام راه‌اندازی به کانال
         self._send_startup_message()
@@ -67,22 +92,24 @@ class AutonomousScheduler:
         """پیام راه‌اندازی به کانال"""
         from config import SCAN_INTERVAL
         msg = (
-            "🤖 **بات سیگنال کریپتو - راه‌اندازی شد**\n\n"
+            "🤖 **بات سیگنال کریپتو - راه‌اندازی شد (Enhanced v2)**\n\n"
             "✅ سیستم کاملاً خودکار فعال شد\n"
-            "📊 9 سیستم تحلیل در حال کار\n"
-            f"⏱️ فاصله اسکن: هر {SCAN_INTERVAL // 60} دقیقه\n"
+            "📊 9 سیستم تحلیل پیشرفته در حال کار\n"
+            f"⏱️ فاصله اسکن: تطبیقی (پایه: {SCAN_INTERVAL // 60} دقیقه)\n"
             "🌐 کریپتو 24/7 - هیچ محدودیت ساعتی\n\n"
             "🎯 سیستم‌ها:\n"
-            "  1️⃣ Order Flow\n"
+            "  1️⃣ Order Flow (با CVD واقعی Futures)\n"
             "  2️⃣ Liquidity Scanner\n"
-            "  3️⃣ Whale Scanner\n"
-            "  4️⃣ Whale Hunter\n"
-            "  5️⃣ Pre-Movement Detector\n"
-            "  6️⃣ ZoneHunter\n"
-            "  7️⃣ Order Flow Matrix PRO\n"
-            "  8️⃣ Market Context (BTC + ADX)\n"
-            "  9️⃣ Funding/OI Analyzer\n\n"
-            "⚡ سیگنال‌ها خودکار ارسال میشن - نیازی به دستور نیست!"
+            "  3️⃣ Whale Scanner + Whale Hunter\n"
+            "  4️⃣ Pre-Movement Detector\n"
+            "  5️⃣ ZoneHunter (Triple SuperTrend + VWAP)\n"
+            "  6️⃣ Order Flow Matrix PRO (Multi-TF)\n"
+            "  7️⃣ Market Context (BTC + ADX + RSI + Vol Profile)\n"
+            "  8️⃣ Funding/OI (Long/Short Ratio + OI Change)\n"
+            "  9️⃣ ICT Strategy (FVG + OB + BOS/CHoCH)\n\n"
+            "⚡ اسکن همزمان با ThreadPool\n"
+            "⚡ اولویت: ارزهای پرحجم اول اسکن میشن\n"
+            "⚡ سیگنال‌ها خودکار ارسال میشن!"
         )
         try:
             self.telegram_sender(msg)
@@ -90,36 +117,89 @@ class AutonomousScheduler:
             logger.error(f"خطا در ارسال پیام راه‌اندازی: {e}")
 
     def _scan_loop(self):
-        """حلقه اصلی اسکن - هر 8 دقیقه"""
+        """حلقه اصلی اسکن - با فاصله تطبیقی"""
         from config import SCAN_INTERVAL
 
-        # اسکن اولیه با کمی تأخیر (5 ثانیه) برای اطمینان از اتصال
+        # اسکن اولیه با کمی تأخیر
         time.sleep(5)
 
         while self.running:
             try:
                 self._do_single_scan()
                 self.consecutive_errors = 0
+                self.backoff_seconds = 60  # Reset backoff on success
             except Exception as e:
                 self.error_count += 1
                 self.consecutive_errors += 1
                 logger.error(f"❌ خطا در اسکن #{self.scan_count}: {e}")
                 logger.error(traceback.format_exc())
 
-                # اگه 5 خطای پشت سرهم → 1 دقیقه صبر بیشتر
-                if self.consecutive_errors >= 5:
+                # Exponential backoff
+                if self.consecutive_errors >= 3:
+                    self.backoff_seconds = min(self.backoff_seconds * 2, 300)
+                    logger.warning(
+                        f"⚠️ {self.consecutive_errors} خطای پشت سرهم - "
+                        f"صبر {self.backoff_seconds} ثانیه (exponential backoff)"
+                    )
+                    time.sleep(self.backoff_seconds)
+                elif self.consecutive_errors >= 5:
                     logger.warning("⚠️ 5 خطای پشت سرهم - 60 ثانیه صبر اضافی")
                     time.sleep(60)
                     self.consecutive_errors = 0
 
-            # صبر تا اسکن بعدی
-            logger.info(f"⏳ صبر {SCAN_INTERVAL} ثانیه تا اسکن بعدی...")
-            time.sleep(SCAN_INTERVAL)
+            # فاصله تطبیقی تا اسکن بعدی
+            sleep_time = self._get_adaptive_interval()
+            logger.info(f"⏳ صبر {sleep_time} ثانیه تا اسکن بعدی (adaptive)...")
+            time.sleep(sleep_time)
+
+    def _get_adaptive_interval(self):
+        """
+        فاصله اسکن تطبیقی
+        - نوسان بالا = اسکن سریع‌تر (4 دقیقه)
+        - نوسان عادی = فاصله استاندارد (8 دقیقه)
+        - نوسان پایین = اسکن آرام‌تر (10 دقیقه)
+        """
+        from config import SCAN_INTERVAL
+
+        if self.adaptive_interval:
+            return self.adaptive_interval
+
+        # Check BTC volatility for adaptive interval
+        try:
+            btc_candles = self.market.get_candles_enhanced("BTCUSDT", "1h", 20)
+            if btc_candles and len(btc_candles) >= 15:
+                # Calculate recent volatility
+                recent_closes = [c["close"] for c in btc_candles[-5:]]
+                avg_close = sum(c["close"] for c in btc_candles[-15:])
+                if avg_close > 0:
+                    recent_change = abs(recent_closes[-1] - recent_closes[0]) / recent_closes[0] * 100
+                    if recent_change > 3.0:
+                        # High volatility - scan faster
+                        self.adaptive_interval = max(240, SCAN_INTERVAL // 2)  # 4 min
+                        self.last_volatility = "high"
+                        logger.info(f"⚡ نوسان بالا ({recent_change:.1f}%) - اسکن سریع: {self.adaptive_interval}s")
+                    elif recent_change < 0.5:
+                        # Low volatility - scan slower
+                        self.adaptive_interval = SCAN_INTERVAL + 120  # 10 min
+                        self.last_volatility = "low"
+                        logger.info(f"😴 نوسان پایین ({recent_change:.1f}%) - اسکن آرام: {self.adaptive_interval}s")
+                    else:
+                        self.adaptive_interval = SCAN_INTERVAL
+                        self.last_volatility = "normal"
+                else:
+                    self.adaptive_interval = SCAN_INTERVAL
+            else:
+                self.adaptive_interval = SCAN_INTERVAL
+        except Exception:
+            self.adaptive_interval = SCAN_INTERVAL
+
+        return self.adaptive_interval
 
     def _do_single_scan(self):
-        """انجام یه دور اسکن کامل"""
+        """انجام یه دور اسکن کامل با اسکن همزمان"""
         self.scan_count += 1
         self.last_scan_time = time.time()
+        self.adaptive_interval = None  # Reset for re-evaluation
 
         logger.info(f"🔍 اسکن #{self.scan_count} شروع شد ({datetime.now().strftime('%H:%M:%S')})")
 
@@ -132,41 +212,66 @@ class AutonomousScheduler:
         total = len(symbols)
         logger.info(f"📊 {total} ارز برای اسکن")
 
-        # مرحله 1: Quick Scan
+        # مرحله 1: Quick Scan همزمان (ThreadPool)
         candidates = []
         scanned = 0
-        for sym_info in symbols:
-            if not self.running:
-                break
+        scan_start = time.time()
 
+        def quick_scan_task(sym_info):
+            """تسک اسکن سریع برای ThreadPool"""
+            if not self.running:
+                return None
             symbol = sym_info["symbol"]
             base = sym_info["base"]
             is_shitcoin = sym_info.get("is_shitcoin", False)
 
-            # چک cooldown
             if not self.engine.should_send_signal(symbol):
-                continue
+                return None
 
-            scanned += 1
             try:
                 result = self.engine.quick_scan(symbol, base, is_shitcoin=is_shitcoin)
                 if result:
                     _, _, _, quick_score, direction = result
                     if direction != "NEUTRAL" or quick_score >= 55:
-                        candidates.append((result, sym_info))
+                        return (result, sym_info, quick_score)
             except Exception as e:
                 logger.debug(f"خطا در quick_scan {symbol}: {e}")
+            return None
 
-            time.sleep(0.15)
+        # Use ThreadPoolExecutor for concurrent quick scans
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            futures = {
+                executor.submit(quick_scan_task, sym_info): sym_info
+                for sym_info in symbols
+            }
+            for future in as_completed(futures):
+                if not self.running:
+                    break
+                result = future.result()
+                if result:
+                    candidates.append(result)
+                    scanned += 1
 
-        logger.info(f"✅ Quick scan: {scanned} ارز → {len(candidates)} کاندید")
+        scan_duration = time.time() - scan_start
+        logger.info(
+            f"✅ Quick scan: {scanned} ارز در {scan_duration:.1f}s → {len(candidates)} کاندید"
+        )
 
-        # مرحله 2: Deep Scan
+        # مرتب‌سازی کاندیدها بر اساس امتیاز (بالاترین اول)
+        candidates.sort(key=lambda x: x[2], reverse=True)
+
+        # مرحله 2: Deep Scan (همزمان، محدود به top کاندیدها)
+        # فقط top 15 کاندید رو deep scan کن (جلوگیری از API spam)
+        max_deep_scans = min(15, len(candidates))
+        top_candidates = candidates[:max_deep_scans]
+
         found_signals = []
-        for i, (quick_result, sym_info) in enumerate(candidates):
-            if not self.running:
-                break
 
+        def deep_scan_task(candidate):
+            """تسک اسکن عمیق برای ThreadPool"""
+            if not self.running:
+                return None
+            result, sym_info, _ = candidate
             symbol = sym_info["symbol"]
             base = sym_info["base"]
             is_shitcoin = sym_info.get("is_shitcoin", False)
@@ -174,12 +279,27 @@ class AutonomousScheduler:
             try:
                 signal = self.engine.scan_symbol(symbol, base, is_shitcoin=is_shitcoin)
                 if signal and signal.get("direction") != "NEUTRAL":
-                    found_signals.append(signal)
                     self.engine.mark_signal_sent(symbol)
+                    return signal
             except Exception as e:
                 logger.error(f"خطا در deep scan {symbol}: {e}")
+            return None
 
-            time.sleep(0.3)
+        # Deep scan with limited concurrency (3 workers to avoid API rate limits)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                executor.submit(deep_scan_task, cand): cand
+                for cand in top_candidates
+            }
+            for future in as_completed(futures):
+                if not self.running:
+                    break
+                signal = future.result()
+                if signal:
+                    found_signals.append(signal)
+
+        # مرتب‌سازی سیگنال‌ها بر اساس امتیاز
+        found_signals.sort(key=lambda s: s.get("score", 0), reverse=True)
 
         # ارسال سیگنال‌ها
         if found_signals:
@@ -191,15 +311,25 @@ class AutonomousScheduler:
                         self.telegram_sender(msg)
                         self.signal_count += 1
                         self.last_signal_time = time.time()
-                        logger.info(f"📨 سیگنال {signal.get('symbol')} ارسال شد")
+                        self.signal_history_log.append({
+                            "symbol": signal.get("symbol"),
+                            "direction": signal.get("direction"),
+                            "score": signal.get("score"),
+                            "time": time.time(),
+                        })
+                        # Trim history
+                        if len(self.signal_history_log) > self.max_history:
+                            self.signal_history_log = self.signal_history_log[-self.max_history:]
+                        logger.info(f"📨 سیگنال {signal.get('symbol')} ({signal.get('direction')}) ارسال شد")
                         time.sleep(2)  # فاصله بین ارسال‌ها
                 except Exception as e:
                     logger.error(f"خطا در ارسال سیگنال: {e}")
         else:
             logger.info("⚪ هیچ سیگنالی یافت نشد")
 
+        total_duration = time.time() - scan_start
         logger.info(
-            f"📊 اسکن #{self.scan_count} کامل شد: "
+            f"📊 اسکن #{self.scan_count} کامل شد در {total_duration:.1f}s: "
             f"{scanned} ارز → {len(candidates)} کاندید → {len(found_signals)} سیگنال"
         )
 
@@ -221,11 +351,17 @@ class AutonomousScheduler:
         time_since_scan = now - self.last_scan_time
         time_since_signal = now - self.last_signal_time
 
+        # Signal quality stats
+        recent_signals = self.signal_history_log[-10:]
+        avg_score = sum(s["score"] for s in recent_signals) / len(recent_signals) if recent_signals else 0
+
         status = (
             f"💓 Health Check | "
             f"اسکن‌ها: {self.scan_count} | "
             f"سیگنال‌ها: {self.signal_count} | "
             f"خطاها: {self.error_count} | "
+            f"میانگین امتیاز: {avg_score:.0f} | "
+            f"نوسان: {self.last_volatility} | "
             f"آخرین اسکن: {int(time_since_scan // 60)}m ago"
         )
         logger.info(status)
@@ -234,9 +370,11 @@ class AutonomousScheduler:
         from config import SCAN_INTERVAL
         if time_since_scan > SCAN_INTERVAL * 3:
             logger.warning(f"⚠️ {int(time_since_scan // 60)} دقیقه از آخرین اسکن گذشته!")
-            self._send_alert(f"⚠️ **هشدار سلامت**\n\n"
-                           f"⏰ {int(time_since_scan // 60)} دقیقه از آخرین اسکن گذشته!\n"
-                           f"🔧 در حال ریکاوری...")
+            self._send_alert(
+                f"⚠️ **هشدار سلامت**\n\n"
+                f"⏰ {int(time_since_scan // 60)} دقیقه از آخرین اسکن گذشته!\n"
+                f"🔧 در حال ریکاوری..."
+            )
 
     def _send_alert(self, message):
         """ارسال هشدار مدیریتی"""

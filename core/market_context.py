@@ -19,6 +19,15 @@ class MarketContextAnalyzer:
     """
     تحلیل زمینه کلی بازار
     برای جلوگیری از سیگنال‌هایی که برخلاف جهت اصلی بازار هستن
+    
+    شامل:
+    1. BTC Trend Direction (تأثیر BTC روی altcoin)
+    2. Market Regime Detection (ADX-based: Trending vs Ranging)
+    3. BTC-Altcoin Correlation
+    4. Market Structure (BOS/CHoCH)
+    5. RSI (overbought/oversold)
+    6. Volume Profile (high volume nodes = S/R)
+    7. Volatility Regime (ATR-based)
     """
 
     def __init__(self):
@@ -30,6 +39,12 @@ class MarketContextAnalyzer:
         self.corr_lookback = 20
         # Structure settings
         self.structure_lookback = 50
+        # RSI settings
+        self.rsi_period = 14
+        self.rsi_overbought = 70
+        self.rsi_oversold = 30
+        # Volume profile settings
+        self.vp_bins = 20
 
     def calculate_adx(self, candles):
         """
@@ -290,6 +305,198 @@ class MarketContextAnalyzer:
             "swing_lows": len(swing_lows),
         }
 
+    def calculate_rsi(self, candles, period=14):
+        """
+        محاسبه RSI (Relative Strength Index)
+        RSI > 70: اشباع خرید (overbought) - احتمال برگشت نزولی
+        RSI < 30: اشباع فروش (oversold) - احتمال برگشت صعودی
+        RSI 40-60: خنثی
+        """
+        if len(candles) < period + 1:
+            return {"rsi": 50, "signal": "neutral"}
+        
+        closes = [c["close"] for c in candles]
+        gains = []
+        losses = []
+        
+        for i in range(1, len(closes)):
+            change = closes[i] - closes[i-1]
+            if change > 0:
+                gains.append(change)
+                losses.append(0)
+            else:
+                gains.append(0)
+                losses.append(abs(change))
+        
+        # Wilder's smoothing
+        avg_gain = np.mean(gains[:period])
+        avg_loss = np.mean(losses[:period])
+        
+        for i in range(period, len(gains)):
+            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        
+        if avg_loss == 0:
+            rsi = 100.0
+        else:
+            rs = avg_gain / avg_loss
+            rsi = 100 - (100 / (1 + rs))
+        
+        # RSI trend (rising or falling)
+        if len(closes) >= period * 2 + 1:
+            prev_gains = []
+            prev_losses = []
+            prev_closes = closes[:period+1]
+            for i in range(1, len(prev_closes)):
+                change = prev_closes[i] - prev_closes[i-1]
+                if change > 0:
+                    prev_gains.append(change)
+                    prev_losses.append(0)
+                else:
+                    prev_gains.append(0)
+                    prev_losses.append(abs(change))
+            prev_avg_gain = np.mean(prev_gains)
+            prev_avg_loss = np.mean(prev_losses)
+            if prev_avg_loss > 0:
+                prev_rs = prev_avg_gain / prev_avg_loss
+                prev_rsi = 100 - (100 / (1 + prev_rs))
+            else:
+                prev_rsi = 100
+            rsi_trend = "rising" if rsi > prev_rsi else "falling"
+        else:
+            rsi_trend = "unknown"
+        
+        signal = "neutral"
+        if rsi > self.rsi_overbought:
+            signal = "overbought"
+        elif rsi < self.rsi_oversold:
+            signal = "oversold"
+        elif rsi > 55:
+            signal = "bullish"
+        elif rsi < 45:
+            signal = "bearish"
+        
+        return {
+            "rsi": round(rsi, 2),
+            "signal": signal,
+            "trend": rsi_trend,
+        }
+
+    def calculate_volume_profile(self, candles, bins=20):
+        """
+        محاسبه Volume Profile
+        پیدا کردن سطوحی که بیشترین حجم معاملات صورت گرفته
+        
+        High Volume Nodes (HVN) = سطوح حمایت/مقاومت قوی
+        Low Volume Nodes (LVN) = سطوحی که قیمت سریع رد میشه
+        
+        Returns: {nodes: [...], hvn: price, lvn: price, current_poc: price}
+        """
+        if len(candles) < 10:
+            return {"nodes": [], "hvn": None, "lvn": None, "poc": None}
+        
+        # Get price range
+        all_highs = [c["high"] for c in candles]
+        all_lows = [c["low"] for c in candles]
+        price_max = max(all_highs)
+        price_min = min(all_lows)
+        
+        if price_max == price_min:
+            return {"nodes": [], "hvn": None, "lvn": None, "poc": None}
+        
+        # Create bins
+        bin_size = (price_max - price_min) / bins
+        bin_volumes = [0] * bins
+        bin_prices = [price_min + (i + 0.5) * bin_size for i in range(bins)]
+        
+        # Distribute volume into bins
+        for c in candles:
+            vol = c["volume"]
+            # Distribute volume across the candle's range
+            c_low = c["low"]
+            c_high = c["high"]
+            
+            start_bin = int((c_low - price_min) / bin_size)
+            end_bin = int((c_high - price_min) / bin_size)
+            start_bin = max(0, min(bins - 1, start_bin))
+            end_bin = max(0, min(bins - 1, end_bin))
+            
+            if start_bin == end_bin:
+                bin_volumes[start_bin] += vol
+            else:
+                # Distribute proportionally
+                per_bin = vol / (end_bin - start_bin + 1)
+                for b in range(start_bin, end_bin + 1):
+                    bin_volumes[b] += per_bin
+        
+        # Find Point of Control (POC) - highest volume bin
+        poc_idx = bin_volumes.index(max(bin_volumes))
+        poc_price = bin_prices[poc_idx]
+        
+        # Find HVN and LVN
+        avg_vol = np.mean(bin_volumes)
+        hvn_nodes = [(bin_prices[i], bin_volumes[i]) for i in range(bins) if bin_volumes[i] > avg_vol * 1.5]
+        lvn_nodes = [(bin_prices[i], bin_volumes[i]) for i in range(bins) if bin_volumes[i] < avg_vol * 0.5]
+        
+        current_price = candles[-1]["close"]
+        
+        # Find nearest HVN above and below
+        hvn_above = None
+        hvn_below = None
+        for price, vol in hvn_nodes:
+            if price > current_price and (hvn_above is None or price < hvn_above[0]):
+                hvn_above = (price, vol)
+            if price < current_price and (hvn_below is None or price > hvn_below[0]):
+                hvn_below = (price, vol)
+        
+        return {
+            "nodes": [(p, v) for p, v in zip(bin_prices, bin_volumes)],
+            "poc": poc_price,
+            "hvn": hvn_above[0] if hvn_above else None,
+            "hvn_below": hvn_below[0] if hvn_below else None,
+            "lvn_count": len(lvn_nodes),
+            "current_vs_poc": "above" if current_price > poc_price else "below" if current_price < poc_price else "at",
+        }
+
+    def calculate_volatility(self, candles):
+        """
+        محاسبه نوسان بازار (ATR-based)
+        
+        High volatility = فرصت سود بالاتر ولی استاپ عریض‌تر
+        Low volatility = اسکوییز احتمالی (pump/dump قریب‌الوقوع)
+        """
+        if len(candles) < 15:
+            return {"volatility": "unknown", "atr_pct": 0}
+        
+        # Calculate ATR
+        tr_values = []
+        for i in range(1, len(candles)):
+            high = candles[i]["high"]
+            low = candles[i]["low"]
+            prev_close = candles[i-1]["close"]
+            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+            tr_values.append(tr)
+        
+        atr = np.mean(tr_values[-14:])
+        current_price = candles[-1]["close"]
+        atr_pct = (atr / current_price * 100) if current_price > 0 else 0
+        
+        # Volatility regime
+        if atr_pct > 3.0:
+            vol_regime = "high"
+        elif atr_pct > 1.5:
+            vol_regime = "normal"
+        elif atr_pct > 0.5:
+            vol_regime = "low"
+        else:
+            vol_regime = "very_low"  # Squeeze
+        
+        return {
+            "volatility": vol_regime,
+            "atr_pct": round(atr_pct, 2),
+            "squeeze": vol_regime == "very_low",
+        }
+
     def analyze(self, symbol_candles, btc_candles):
         """
         تحلیل کامل زمینه بازار
@@ -306,7 +513,16 @@ class MarketContextAnalyzer:
         # 4. Market Structure
         structure = self.detect_market_structure(symbol_candles)
 
-        # 5. Combined Analysis
+        # 5. RSI
+        rsi = self.calculate_rsi(symbol_candles, self.rsi_period)
+
+        # 6. Volume Profile
+        vol_profile = self.calculate_volume_profile(symbol_candles, self.vp_bins)
+
+        # 7. Volatility Regime
+        volatility = self.calculate_volatility(symbol_candles)
+
+        # 8. Combined Analysis
         signals = []
         score_adjustment = 0
         direction_filter = None  # None = no filter, or "LONG"/"SHORT"
@@ -334,7 +550,6 @@ class MarketContextAnalyzer:
         corr = correlation["correlation"]
         if corr > 0.7:
             signals.append(f"🔗 همبستگی قوی با BTC ({corr:.2f}) - جهت باید هماهنگ باشه")
-            # If strong correlation, enforce BTC direction
             if btc_direction == "bullish":
                 direction_filter = "LONG"
             elif btc_direction == "bearish":
@@ -352,7 +567,7 @@ class MarketContextAnalyzer:
             score_adjustment += 5
         elif reg == "ranging":
             signals.append(f"↔️ بازار رنج (ADX: {regime['adx']}) - فقط ستاپ‌های سوپر قوی")
-            score_adjustment -= 10  # Penalty for ranging market
+            score_adjustment -= 10
 
         # Structure Filter
         struct = structure["structure"]
@@ -366,15 +581,63 @@ class MarketContextAnalyzer:
             signals.append(f"⚠️ Change of Character ({struct}) - احتمال برگشت")
             score_adjustment -= 3
 
+        # RSI Analysis
+        rsi_val = rsi["rsi"]
+        rsi_sig = rsi["signal"]
+        if rsi_sig == "overbought":
+            signals.append(f"🔴 RSI اشباع خرید: {rsi_val:.0f} (احتمال برگشت نزولی)")
+            score_adjustment -= 5
+        elif rsi_sig == "oversold":
+            signals.append(f"🟢 RSI اشباع فروش: {rsi_val:.0f} (احتمال برگشت صعودی)")
+            score_adjustment += 5
+        elif rsi_sig == "bullish":
+            signals.append(f"🟢 RSI صعودی: {rsi_val:.0f}")
+            score_adjustment += 2
+        elif rsi_sig == "bearish":
+            signals.append(f"🔴 RSI نزولی: {rsi_val:.0f}")
+            score_adjustment -= 2
+
+        # Volume Profile
+        poc = vol_profile.get("poc")
+        current_price = symbol_candles[-1]["close"] if symbol_candles else 0
+        if poc and current_price:
+            poc_dist = abs(current_price - poc) / current_price * 100
+            vs_poc = vol_profile.get("current_vs_poc", "")
+            if vs_poc == "above":
+                signals.append(f"📊 قیمت بالای POC ({poc_dist:.1f}% بالاتر) - تمایل صعودی")
+                score_adjustment += 2
+            elif vs_poc == "below":
+                signals.append(f"📊 قیمت زیر POC ({poc_dist:.1f}% پایین‌تر) - تمایل نزولی")
+                score_adjustment -= 2
+            
+            # HVN as S/R
+            hvn = vol_profile.get("hvn")
+            hvn_below = vol_profile.get("hvn_below")
+            if hvn:
+                signals.append(f"📊 HVN مقاومت: {hvn:.4f}")
+            if hvn_below:
+                signals.append(f"📊 HVN حمایت: {hvn_below:.4f}")
+
+        # Volatility Regime
+        vol_reg = volatility["volatility"]
+        atr_pct = volatility["atr_pct"]
+        if vol_reg == "high":
+            signals.append(f"⚡ نوسان بالا (ATR: {atr_pct:.1f}%) - استاپ عریض‌تر لازمه")
+        elif vol_reg == "very_low" or volatility.get("squeeze"):
+            signals.append(f"🔥 اسکوییز نوسان (ATR: {atr_pct:.1f}%) - پمپ/دامپ قریب‌الوقوع!")
+
         return {
             "btc_trend": btc_trend,
             "regime": regime,
             "correlation": correlation,
             "structure": structure,
+            "rsi": rsi,
+            "volume_profile": vol_profile,
+            "volatility": volatility,
             "signals": signals,
             "score_adjustment": score_adjustment,
             "direction_filter": direction_filter,
-            "context_score": 50 + score_adjustment,
+            "context_score": max(0, min(100, 50 + score_adjustment)),
         }
 
     def _calculate_ema(self, values, period):

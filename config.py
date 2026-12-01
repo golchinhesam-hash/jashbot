@@ -205,8 +205,29 @@ MAX_FUTURES_STOP_PCT_MAIN = 5.0       # 5% برای ارزهای اصلی
 MAX_FUTURES_STOP_PCT_SHITCOIN = 5.0   # 5% برای شت‌کوین هم (با 3x = 15% max loss)
 
 # TP Ratios
-FUTURES_TP_RATIOS = [5.0, 10.0, 15.0]  # RR برای ارزهای اصلی
-FUTURES_TP_RATIOS_SHITCOIN = [4.0, 8.0, 12.0]  # RR کمتر برای شت‌کوین
+FUTURES_TP_RATIOS = [1.5, 3.0, 5.0]  # RR برای ارزهای اصلی (TP1 نزدیک برای سود سریع)
+FUTURES_TP_RATIOS_SHITCOIN = [1.5, 3.0, 4.0]  # RR برای شت‌کوین‌ها
+
+# حداقل فاصله TP1 از ورود (درصد) - برای اطمینان از سود معنی‌دار
+MIN_TP1_DISTANCE_PCT = 1.5  # حداقل 1.5% سود برای هدف اول
+
+# ===================== موتور کندل 1 ساعته (1H Master) =====================
+# همه چیز بر پایه کندل 1 ساعته: جهت، ورود، استاپ، تارگت
+PRIMARY_TIMEFRAME = "1h"
+
+# سیگنال فقط وقتی صادر می‌شه که کندل 1H هم‌جهت باشه (غیرفعال نکن!)
+REQUIRE_1H_DIRECTION_MATCH = True
+
+# تارگت‌ها روی سطوح واقعی 1H (حمایت/مقاومت) گذاشته بشن
+TAKE_PROFIT_MODE_STRUCTURE = True
+# اگر سطحی پیدا نشد، این درصدهای سود استفاده می‌شن
+TP_DEFAULT_RATIOS = [2.0, 4.0, 6.0]
+
+# افق زمانی تارگت‌ها بر حسب تعداد کندل 1 ساعته (برای فیلتر سطح)
+TP_BARS_1H = 12
+
+# حداکثر بدنه کندل 1H جاری که اجازه ورود فوری می‌ده (بیشتر از این = دیر شده)
+MAX_1H_CHASE_BODY_PCT = 1.8
 
 # ===================== Risk Management =====================
 # حداکثر ضرر روزانه (به درصد سرمایه)
@@ -220,8 +241,8 @@ MAX_OPEN_POSITIONS = 3
 
 # ===================== تنظیمات ICT (Inner Circle Trader) =====================
 # حداقل سود واقعی قبل از اهرم
-MIN_FUTURES_PROFIT_MAIN = 10.0      # 10% واقعی
-MIN_FUTURES_PROFIT_SHITCOIN = 12.0  # 12% واقعی
+MIN_FUTURES_PROFIT_MAIN = 5.0       # 5% واقعی (کاهش چون TP1 نزدیک‌تره)
+MIN_FUTURES_PROFIT_SHITCOIN = 6.0   # 6% واقعی
 
 # حداقل امتیاز ICT
 MIN_FUTURES_SCORE_MAIN = 50       # 50/100

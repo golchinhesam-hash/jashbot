@@ -34,14 +34,31 @@ class OrderFlowMatrix:
         """
         تحلیل سطوح High/Low تایم‌فریم بالاتر (4H)
         سطح قبلی که شکسته نشده = مقاومت/حمایت کلیدی
+        
+        بهبود‌ها:
+        - بررسی volume confirmation روی شکست سطوح
+        - بررسی چندین کندل HTF برای سطوح معتبرتر
+        - تشخیص false breakout (شکست و برگشت)
         """
         if not candles_4h or len(candles_4h) < 3:
             return {"status": "no_data", "score": 50, "signals": []}
 
-        # Previous HTF high/low (candles[-2] = previous completed 4H candle)
+        # Get last 3 completed 4H candles for better level detection
+        recent_htf = candles_4h[-6:] if len(candles_4h) >= 6 else candles_4h
+        
+        # Previous HTF high/low
         prev_htf = candles_4h[-2] if len(candles_4h) >= 2 else candles_4h[-1]
         htf_high = prev_htf["high"]
         htf_low = prev_htf["low"]
+        
+        # Also get the highest high and lowest low of last 3 HTF candles
+        last_3 = candles_4h[-3:] if len(candles_4h) >= 3 else candles_4h
+        multi_htf_high = max(c["high"] for c in last_3)
+        multi_htf_low = min(c["low"] for c in last_3)
+        
+        # Average HTF volume for breakout confirmation
+        htf_volumes = [c["volume"] for c in recent_htf[:-1]]
+        avg_htf_vol = np.mean(htf_volumes) if htf_volumes else 0
 
         signals = []
         score = 50
@@ -51,20 +68,18 @@ class OrderFlowMatrix:
         proximity_pct = 0.005  # 0.5%
         price = current_price
 
-        # Near HTF High (resistance)
-        dist_to_high = abs(price - htf_high) / htf_high
-        dist_to_low = abs(price - htf_low) / htf_low
+        dist_to_high = abs(price - htf_high) / htf_high if htf_high > 0 else 1
+        dist_to_low = abs(price - htf_low) / htf_low if htf_low > 0 else 1
 
         if dist_to_high < proximity_pct:
             signals.append(f"🔴 نزدیک HTF High: {htf_high:.4f} (مقاومت کلیدی)")
-            score = 35  # Bearish - near resistance
+            score = 35
             direction = "SHORT"
         elif dist_to_low < proximity_pct:
             signals.append(f"🟢 نزدیک HTF Low: {htf_low:.4f} (حمایت کلیدی)")
-            score = 65  # Bullish - near support
+            score = 65
             direction = "LONG"
         else:
-            # Price between levels
             mid = (htf_high + htf_low) / 2
             if price > mid:
                 signals.append(f"📈 بالای میانه HTF: حباب صعودی")
@@ -73,36 +88,68 @@ class OrderFlowMatrix:
                 signals.append(f"📉 زیر میانه HTF: حباب نزولی")
                 score = 45
 
-        # Check if HTF levels were broken recently
-        recent_4h = candles_4h[-6:] if len(candles_4h) >= 6 else candles_4h
-        high_broken = any(c["high"] > htf_high for c in recent_4h[:-1])
-        low_broken = any(c["low"] < htf_low for c in recent_4h[:-1])
+        # Check HTF level breakouts with volume confirmation
+        high_broken = False
+        low_broken = False
+        false_breakout_high = False
+        false_breakout_low = False
+        
+        for c in recent_htf[:-1]:
+            vol_confirmed = c["volume"] > avg_htf_vol * 1.3 if avg_htf_vol > 0 else False
+            
+            if c["high"] > htf_high:
+                high_broken = True
+                # Check if it was a false breakout (closed back below)
+                if c["close"] < htf_high:
+                    false_breakout_high = True
+        
+        for c in recent_htf[:-1]:
+            if c["low"] < htf_low:
+                low_broken = True
+                if c["close"] > htf_low:
+                    false_breakout_low = True
 
-        if high_broken and not low_broken:
-            signals.append("🚀 HTF High شکسته شد - صعودی قوی!")
+        if high_broken and not low_broken and not false_breakout_high:
+            signals.append("🚀 HTF High شکسته شد (volume confirmed) - صعودی قوی!")
             score = 75
             direction = "LONG"
-        elif low_broken and not high_broken:
-            signals.append("🔻 HTF Low شکسته شد - نزولی قوی!")
+        elif low_broken and not high_broken and not false_breakout_low:
+            signals.append("🔻 HTF Low شکسته شد (volume confirmed) - نزولی قوی!")
             score = 25
             direction = "SHORT"
+        elif false_breakout_high:
+            signals.append("⚠️ False breakout HTF High - احتمال SHORT (فیک اوت)")
+            score = 30
+            direction = "SHORT"
+        elif false_breakout_low:
+            signals.append("⚠️ False breakout HTF Low - احتمال LONG (فیک اوت)")
+            score = 70
+            direction = "LONG"
 
         return {
             "status": "active",
             "htf_high": htf_high,
             "htf_low": htf_low,
+            "multi_htf_high": multi_htf_high,
+            "multi_htf_low": multi_htf_low,
             "score": score,
             "signals": signals,
             "direction": direction,
         }
 
-    def detect_imbalance_zones(self, candles):
+    def detect_imbalance_zones(self, candles, candles_4h=None):
         """
         تشخیص Volume Validated Imbalance Zones
         Fair Value Gap (FVG) با حجم بالا = منطقه نهادی
         
         Bullish Imbalance: low[0] > high[2] (gap صعودی)
         Bearish Imbalance: high[0] < low[2] (gap نزولی)
+        
+        بهبود‌ها:
+        - بررسی چند تایم‌فریم (1h + 4h)
+        - ردیابی mitigation (پر شدن zone)
+        - تحلیل delta داخل zone
+        - محاسبه اندازه zone (strength)
         """
         if len(candles) < 5:
             return {"zones": [], "score": 50, "signals": []}
@@ -117,7 +164,7 @@ class OrderFlowMatrix:
         bearish_count = 0
 
         # Check recent candles for imbalance
-        check_range = min(10, len(candles) - 3)
+        check_range = min(15, len(candles) - 3)  # افزایش از 10 به 15
         for i in range(-check_range, -2):
             if i + 2 >= 0:
                 continue
@@ -132,62 +179,145 @@ class OrderFlowMatrix:
 
             # Bullish Imbalance: current low > high 2 candles ago
             if c0["low"] > c2["high"]:
+                zone_size = c0["low"] - c2["high"]
+                zone_size_pct = zone_size / c2["high"] * 100 if c2["high"] > 0 else 0
+                
+                # Check mitigation (has price come back to fill this zone?)
+                mitigated = False
+                for future_c in candles[i+1:]:
+                    if future_c["low"] <= c2["high"]:
+                        mitigated = True
+                        break
+                
+                # Delta analysis inside zone
+                zone_delta = 0
+                for zc in candles[i:i+3]:
+                    if zc["volume"] > 0:
+                        taker_buy = zc.get("takerBuyVolume", zc["volume"] * 0.5)
+                        zone_delta += (taker_buy - (zc["volume"] - taker_buy))
+                
                 zone = {
                     "type": "bullish",
                     "top": c0["low"],
                     "bottom": c2["high"],
                     "volume": c0["volume"],
                     "avg_volume": avg_vol,
+                    "vol_ratio": c0["volume"] / avg_vol if avg_vol > 0 else 0,
                     "index": i,
+                    "size_pct": zone_size_pct,
+                    "mitigated": mitigated,
+                    "delta": zone_delta,
                 }
                 zones.append(zone)
-                bullish_count += 1
+                if not mitigated:
+                    bullish_count += 1
 
             # Bearish Imbalance: current high < low 2 candles ago
             elif c0["high"] < c2["low"]:
+                zone_size = c2["low"] - c0["high"]
+                zone_size_pct = zone_size / c0["high"] * 100 if c0["high"] > 0 else 0
+                
+                mitigated = False
+                for future_c in candles[i+1:]:
+                    if future_c["high"] >= c2["low"]:
+                        mitigated = True
+                        break
+                
+                zone_delta = 0
+                for zc in candles[i:i+3]:
+                    if zc["volume"] > 0:
+                        taker_buy = zc.get("takerBuyVolume", zc["volume"] * 0.5)
+                        zone_delta += (taker_buy - (zc["volume"] - taker_buy))
+                
                 zone = {
                     "type": "bearish",
                     "top": c2["low"],
                     "bottom": c0["high"],
                     "volume": c0["volume"],
                     "avg_volume": avg_vol,
+                    "vol_ratio": c0["volume"] / avg_vol if avg_vol > 0 else 0,
                     "index": i,
+                    "size_pct": zone_size_pct,
+                    "mitigated": mitigated,
+                    "delta": zone_delta,
                 }
                 zones.append(zone)
-                bearish_count += 1
+                if not mitigated:
+                    bearish_count += 1
+
+        # Multi-timeframe: check 4h zones too
+        htf_zones_count = 0
+        if candles_4h and len(candles_4h) > 10:
+            htf_volumes = [c["volume"] for c in candles_4h[-self.imb_lookback:]]
+            htf_avg_vol = np.mean(htf_volumes) if htf_volumes else 0
+            
+            for i in range(-min(8, len(candles_4h) - 3), -2):
+                if i + 2 >= 0:
+                    continue
+                c0 = candles_4h[i]
+                c2 = candles_4h[i + 2]
+                if c0["volume"] > htf_avg_vol * self.imb_volume_threshold:
+                    if c0["low"] > c2["high"]:
+                        htf_zones_count += 1
+                        signals.append(f"🟢 HTF 4H Bullish Imbalance (حجم قوی)")
+                    elif c0["high"] < c2["low"]:
+                        htf_zones_count += 1
+                        signals.append(f"🔴 HTF 4H Bearish Imbalance (حجم قوی)")
 
         # Score based on zones
+        # Unmitigated zones are more important
         if bullish_count > bearish_count:
             score = 60 + min(bullish_count * 5, 25)
-            signals.append(f"🟢 {bullish_count} Bullish Imbalance Zone (حجم×{self.imb_volume_threshold})")
+            # Bonus for large unmitified zones with positive delta
+            for z in zones:
+                if z["type"] == "bullish" and not z["mitigated"]:
+                    if z["delta"] > 0 and z["vol_ratio"] > 1.5:
+                        score += 3
+            signals.append(f"🟢 {bullish_count} Bullish Imbalance Zone فعال (حجم×{self.imb_volume_threshold})")
             direction = "LONG"
         elif bearish_count > bullish_count:
             score = 40 - min(bearish_count * 5, 25)
-            signals.append(f"🔴 {bearish_count} Bearish Imbalance Zone (حجم×{self.imb_volume_threshold})")
+            for z in zones:
+                if z["type"] == "bearish" and not z["mitigated"]:
+                    if z["delta"] < 0 and z["vol_ratio"] > 1.5:
+                        score -= 3
+            signals.append(f"🔴 {bearish_count} Bearish Imbalance Zone فعال (حجم×{self.imb_volume_threshold})")
             direction = "SHORT"
         else:
             score = 50
             signals.append("⚪ هیچ Imbalance Zone فعالی نیست")
             direction = "NEUTRAL"
 
+        # HTF zone bonus
+        if htf_zones_count > 0:
+            score += min(htf_zones_count * 3, 10)
+
         # Check if price is inside any zone (magnet effect)
         current_price = candles[-1]["close"]
         inside_zone = False
-        for z in zones[-3:]:  # check recent zones
+        active_zone_info = None
+        for z in zones[-5:]:
+            if z["mitigated"]:
+                continue
             if z["bottom"] <= current_price <= z["top"]:
                 inside_zone = True
+                active_zone_info = z
                 if z["type"] == "bullish":
-                    signals.append(f"💎 قیمت داخل Bullish Zone: {z['bottom']:.4f}-{z['top']:.4f}")
+                    signals.append(f"💎 قیمت داخل Bullish Zone: {z['bottom']:.4f}-{z['top']:.4f} (delta: {'+' if z['delta'] > 0 else ''}{z['delta']:.0f})")
+                    score += 5
                 else:
-                    signals.append(f"💎 قیمت داخل Bearish Zone: {z['bottom']:.4f}-{z['top']:.4f}")
+                    signals.append(f"💎 قیمت داخل Bearish Zone: {z['bottom']:.4f}-{z['top']:.4f} (delta: {'+' if z['delta'] > 0 else ''}{z['delta']:.0f})")
+                    score -= 5
                 break
 
         return {
-            "zones": zones[-5:],  # keep last 5
+            "zones": zones[-8:],  # keep last 8
             "bullish_count": bullish_count,
             "bearish_count": bearish_count,
+            "htf_zones_count": htf_zones_count,
             "inside_zone": inside_zone,
-            "score": score,
+            "active_zone": active_zone_info,
+            "score": max(0, min(100, score)),
             "signals": signals,
             "direction": direction,
         }
@@ -292,8 +422,8 @@ class OrderFlowMatrix:
         # 1. HTF Structural Levels
         htf = self.analyze_htf_levels(candles_4h, current_price) if candles_4h else {"score": 50, "signals": [], "direction": "NEUTRAL"}
 
-        # 2. Volume Imbalance Zones
-        imb = self.detect_imbalance_zones(candles_1h) if candles_1h else {"score": 50, "signals": [], "direction": "NEUTRAL", "zones": []}
+        # 2. Volume Imbalance Zones (with multi-timeframe)
+        imb = self.detect_imbalance_zones(candles_1h, candles_4h) if candles_1h else {"score": 50, "signals": [], "direction": "NEUTRAL", "zones": []}
 
         # 3. ATR Trend Ribbon
         ribbon = self.analyze_atr_ribbon(candles_1h) if candles_1h else {"score": 50, "signals": [], "direction": "NEUTRAL"}

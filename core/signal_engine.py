@@ -31,6 +31,12 @@ from config import (
     MIN_FUTURES_PROFIT_SHITCOIN,
     MIN_FUTURES_SCORE_MAIN,
     MIN_FUTURES_SCORE_SHITCOIN,
+    PRIMARY_TIMEFRAME,
+    REQUIRE_1H_DIRECTION_MATCH,
+    TAKE_PROFIT_MODE_STRUCTURE,
+    TP_DEFAULT_RATIOS,
+    TP_BARS_1H,
+    MAX_1H_CHASE_BODY_PCT,
 )
 from core.order_flow import OrderFlowAnalyzer
 from core.liquidity import LiquidityScanner
@@ -415,6 +421,379 @@ def find_nearest_ob(obs, current_price, direction="bullish"):
     return None
 
 
+def calc_atr(candles, period=14):
+    """محاسبه ATR (Average True Range)"""
+    try:
+        if not candles or len(candles) < period + 1:
+            return 0.0
+        trs = []
+        for i in range(-period, 0):
+            c = candles[i]
+            prev_close = candles[i - 1]["close"]
+            tr = max(
+                c["high"] - c["low"],
+                abs(c["high"] - prev_close),
+                abs(c["low"] - prev_close),
+            )
+            trs.append(tr)
+        return float(sum(trs) / len(trs)) if trs else 0.0
+    except Exception:
+        return 0.0
+
+
+# ======================================================================
+# 1H MASTER-PRICE ENGINE
+# سیگنال فقط و فقط وقتی صادر می‌شه که کندل 1 ساعته در جهت سیگنال باشه
+# ======================================================================
+
+HTF_BIAS_LABELS = {
+    "bullish": "صعودی (فشار خرید)",
+    "bearish": "نزولی (فشار فروش)",
+    "neutral": "خنثی (بدون جهت)",
+}
+
+
+def analyze_1h_momentum(candles_1h):
+    """
+    مغز اصلی: آیا کندل 1 ساعته در جهت سیگنال هست یا نه؟
+
+    خروجی:
+      bias        : "bullish" / "bearish" / "neutral"
+      bias_score  : 0..100 (0 = کاملاً نزولی، 100 = کاملاً صعودی)
+      realtime    : آیا کندل جاری در جهت bias حرکت کرده
+      strength    : شدت مومنتوم کندل
+      reasons     : دلایل
+    """
+    out = {
+        "bias": "neutral",
+        "bias_score": 50.0,
+        "realtime": False,
+        "candle_dir": "neutral",
+        "strength": 0.0,
+        "body_pct": 0.0,
+        "atr": 0.0,
+        "atr_pct": 0.0,
+        "clv": 0.5,
+        "ema_fast": None,
+        "ema_slow": None,
+        "ema_slope": 0.0,
+        "reasons": [],
+        "ok": False,
+    }
+
+    if not candles_1h or len(candles_1h) < 30:
+        out["reasons"].append("داده 1H کافی نیست")
+        return out
+
+    live = candles_1h[-1]
+    completed = candles_1h[:-1]
+    price = live["close"]
+    if price <= 0:
+        return out
+
+    reasons = []
+    score = 50.0
+
+    # --- 1. کندل جاری (realtime): Close Location Value ---
+    rng = live["high"] - live["low"]
+    clv = ((live["close"] - live["low"]) / rng) if rng > 0 else 0.5
+    body_pct = abs(live["close"] - live["open"]) / price * 100
+
+    if clv >= 0.65:
+        score += 10
+        candle_dir = "bullish"
+        reasons.append(f"کندل جاری 1H: بسته شدن در {clv*100:.0f}% بالای رنج (خریدار کنترل داره)")
+    elif clv <= 0.35:
+        score -= 10
+        candle_dir = "bearish"
+        reasons.append(f"کندل جاری 1H: بسته شدن در {clv*100:.0f}% پایین رنج (فروشنده کنترل داره)")
+    else:
+        candle_dir = "neutral"
+        reasons.append(f"کندل جاری 1H: بی‌تصمیم (CLV {clv*100:.0f}%)")
+
+    # --- 2. کندل بسته‌شده آخر (خط پایه ورود) ---
+    prev = completed[-1]
+    prev_chg = (prev["close"] - prev["open"]) / prev["open"] * 100 if prev["open"] > 0 else 0
+    if prev["close"] > prev["open"]:
+        score += 6
+        reasons.append(f"کندل 1H بسته‌شده صعودی ({prev_chg:+.2f}%)")
+    elif prev["close"] < prev["open"]:
+        score -= 6
+        reasons.append(f"کندل 1H بسته‌شده نزولی ({prev_chg:+.2f}%)")
+
+    # --- 3. قدرت روند 1H: EMA9 vs EMA21 + شیب ---
+    closes = [c["close"] for c in candles_1h]
+
+    def _ema(vals, period):
+        k = 2.0 / (period + 1)
+        e = vals[0]
+        for v in vals[1:]:
+            e = v * k + e * (1 - k)
+        return e
+
+    ema9 = _ema(closes[-60:], 9)
+    ema21 = _ema(closes[-80:], 21)
+    ema9_prev = _ema(closes[-65:-5], 9)
+    slope = (ema9 - ema9_prev) / price * 100 if price > 0 else 0.0
+
+    if ema9 > ema21:
+        score += 12
+        reasons.append("EMA9 بالای EMA21 در 1H (روند صعودی)")
+    elif ema9 < ema21:
+        score -= 12
+        reasons.append("EMA9 زیر EMA21 در 1H (روند نزولی)")
+
+    if slope > 0.05:
+        score += 5
+        reasons.append(f"شیب EMA9 مثبت ({slope:+.3f}%)")
+    elif slope < -0.05:
+        score -= 5
+        reasons.append(f"شیب EMA9 منفی ({slope:+.3f}%)")
+
+    # --- 4. موقعیت Price Action: HH/HL در 10 کندل آخر ---
+    recent = completed[-10:]
+    highs = [c["high"] for c in recent]
+    lows = [c["low"] for c in recent]
+    hh = highs[-1] >= max(highs[:-1]) if len(highs) > 1 else False
+    hl = lows[-1] >= min(lows[:-3]) if len(lows) > 3 else False
+    lh = highs[-1] <= max(highs[:-3]) if len(highs) > 3 else False
+    ll = lows[-1] <= min(lows[:-1]) if len(lows) > 1 else False
+
+    if hh and hl:
+        score += 6
+        reasons.append("ساختار 1H: Higher High + Higher Low")
+    elif lh and ll:
+        score -= 6
+        reasons.append("ساختار 1H: Lower High + Lower Low")
+
+    # --- 5. حجم کندل جاری ---
+    vols = [c["volume"] for c in candles_1h[-21:-1]]
+    avg_vol = sum(vols) / len(vols) if vols else 0
+    vol_ratio = live["volume"] / avg_vol if avg_vol > 0 else 1.0
+
+    # --- 6. ATR و نوسان ---
+    atr = calc_atr(candles_1h, 14)
+    atr_pct = atr / price * 100 if price > 0 else 0.0
+
+    score = max(0.0, min(100.0, score))
+
+    if score >= 60:
+        bias = "bullish"
+    elif score <= 40:
+        bias = "bearish"
+    else:
+        bias = "neutral"
+
+    out.update({
+        "bias": bias,
+        "bias_score": score,
+        "realtime": candle_dir == bias and bias != "neutral",
+        "candle_dir": candle_dir,
+        "strength": abs(score - 50) / 50,
+        "body_pct": body_pct,
+        "atr": atr,
+        "atr_pct": atr_pct,
+        "clv": clv,
+        "ema_fast": ema9,
+        "ema_slow": ema21,
+        "ema_slope": slope,
+        "vol_ratio": vol_ratio,
+        "reasons": reasons,
+        "ok": True,
+    })
+    return out
+
+
+def check_1h_direction_consistency(candles_1h, direction, mom=None):
+    """
+    آیا کندل 1 ساعته اجازه این سیگنال رو می‌ده؟
+
+    قانون:
+      - سیگنال LONG فقط وقتی کندل 1H در جهت بالا حرکت کرده/می‌کنه
+      - سیگنال SHORT فقط وقتی کندل 1H در جهت پایین حرکت کرده/می‌کنه
+      - در دقیقه‌های اول کندل (کندل نابالغ)، موقعیت قیمت در رنج ملاک است
+    """
+    if mom is None:
+        mom = analyze_1h_momentum(candles_1h)
+
+    res = {"ok": False, "reasons": [], "block": None, "score_adj": 0.0}
+
+    if not mom.get("ok"):
+        res["block"] = "no_data"
+        res["reasons"].append("سیگنال رد شد: داده 1H کافی نیست")
+        return res
+
+    live = candles_1h[-1]
+    prev = candles_1h[-2]
+    live_green = live["close"] > live["open"]
+    prev_green = prev["close"] > prev["open"]
+    live_body = abs(live["close"] - live["open"]) / live["open"] * 100 if live["open"] > 0 else 0
+
+    # کندل 1H چقدر گذشته؟ (ثانیه)
+    _ts = live.get("time") or live.get("timestamp")
+    if _ts:
+        _ts = _ts / 1000.0 if _ts > 1e11 else _ts
+        elapsed = time.time() - _ts
+    else:
+        elapsed = 3600
+    elapsed = max(0.0, min(elapsed, 3600.0))
+    early = elapsed < 60 * 15          # 15 دقیقه اول = کندل نابالغ
+
+    clv = mom.get("clv", 0.5)
+
+    if direction == "LONG":
+        # کندل جاری باید در جهت سیگنال باشه (یا رنگ یا موقعیت قیمت در رنج)
+        if not live_green:
+            if clv >= 0.50:
+                res["score_adj"] -= 3.0
+                res["reasons"].append(
+                    f"⚠️ کندل 1H جاری هنوز سبز نشده ولی قیمت در {clv*100:.0f}% بالای رنج است"
+                )
+            else:
+                res["block"] = "1h_live_red"
+                res["reasons"].append("🚫 سیگنال LONG رد شد: کندل 1 ساعته جاری نزولی (قرمز) است")
+                return res
+
+        # کندل بسته‌شده باید صعودی باشه (در کندل نابالغ سخت‌گیر نباش)
+        if not prev_green and not (early and clv >= 0.55):
+            res["block"] = "1h_prev_red"
+            res["reasons"].append("🚫 سیگنال LONG رد شد: کندل 1 ساعته بسته‌شده نزولی (قرمز) است")
+            return res
+
+        if mom["bias"] != "bullish":
+            res["block"] = "1h_bias"
+            res["reasons"].append(
+                f"🚫 سیگنال LONG رد شد: بایاس 1H {HTF_BIAS_LABELS.get(mom['bias'])} است (score {mom['bias_score']:.0f})"
+            )
+            return res
+
+        if live_body > MAX_1H_CHASE_BODY_PCT:
+            res["block"] = "1h_late"
+            res["reasons"].append(
+                f"🚫 سیگنال LONG رد شد: کندل 1H جاری {live_body:.1f}% حرکت کرده - دیر شده، منتظر پولبک"
+            )
+            return res
+
+        res["score_adj"] = (mom["bias_score"] - 50) * 0.4
+
+    elif direction == "SHORT":
+        if not (live["close"] < live["open"]):
+            if clv <= 0.50:
+                res["score_adj"] -= 3.0
+                res["reasons"].append(
+                    f"⚠️ کندل 1H جاری هنوز قرمز نشده ولی قیمت در {clv*100:.0f}% پایین رنج است"
+                )
+            else:
+                res["block"] = "1h_live_green"
+                res["reasons"].append("🚫 سیگنال SHORT رد شد: کندل 1 ساعته جاری صعودی (سبز) است")
+                return res
+
+        if prev_green and not (early and clv <= 0.45):
+            res["block"] = "1h_prev_green"
+            res["reasons"].append("🚫 سیگنال SHORT رد شد: کندل 1 ساعته بسته‌شده صعودی (سبز) است")
+            return res
+
+        if mom["bias"] != "bearish":
+            res["block"] = "1h_bias"
+            res["reasons"].append(
+                f"🚫 سیگنال SHORT رد شد: بایاس 1H {HTF_BIAS_LABELS.get(mom['bias'])} است (score {mom['bias_score']:.0f})"
+            )
+            return res
+
+        if live_body > MAX_1H_CHASE_BODY_PCT:
+            res["block"] = "1h_late"
+            res["reasons"].append(
+                f"🚫 سیگنال SHORT رد شد: کندل 1H جاری {live_body:.1f}% حرکت کرده - دیر شده، منتظر پولبک"
+            )
+            return res
+
+        res["score_adj"] = (50 - mom["bias_score"]) * 0.4
+
+    res["ok"] = True
+    res["reasons"].append(
+        f"✅ کندل 1H هم‌جهت سیگنال ({HTF_BIAS_LABELS.get(mom['bias'])}, score {mom['bias_score']:.0f})"
+    )
+    return res
+
+
+def analyze_1h_poc(candles_1h, bins=40, lookback=90):
+    """
+    POC / Value Area با دقت بالا روی کندل‌های 1 ساعته
+    حجم هر کندل بین High و Low توزیع می‌شه (نه فقط روی close)
+    """
+    if not candles_1h or len(candles_1h) < 25:
+        return None
+
+    import numpy as np
+
+    data = candles_1h[-lookback:]
+    price_high = max(c["high"] for c in data)
+    price_low = min(c["low"] for c in data)
+    if price_high <= price_low:
+        return None
+
+    edges = np.linspace(price_low, price_high, bins + 1)
+    profile = np.zeros(bins)
+
+    for c in data:
+        lo, hi, vol = c["low"], c["high"], c["volume"]
+        if hi <= lo or vol <= 0:
+            continue
+        b_lo = int(np.clip(np.digitize(lo, edges) - 1, 0, bins - 1))
+        b_hi = int(np.clip(np.digitize(hi, edges) - 1, 0, bins - 1))
+        span = b_hi - b_lo + 1
+        profile[b_lo:b_hi + 1] += vol / span
+
+    total = profile.sum()
+    if total <= 0:
+        return None
+
+    poc_bin = int(np.argmax(profile))
+    poc = float((edges[poc_bin] + edges[poc_bin + 1]) / 2)
+
+    # Value Area (70%)
+    target = total * 0.70
+    acc = profile[poc_bin]
+    lo_b, hi_b = poc_bin, poc_bin
+    while acc < target and (lo_b > 0 or hi_b < bins - 1):
+        down = profile[lo_b - 1] if lo_b > 0 else -1
+        up = profile[hi_b + 1] if hi_b < bins - 1 else -1
+        if up >= down and hi_b < bins - 1:
+            hi_b += 1
+            acc += up
+        elif lo_b > 0:
+            lo_b -= 1
+            acc += down
+        else:
+            break
+
+    val = float(edges[lo_b])
+    vah = float(edges[min(hi_b + 1, bins)])
+
+    price = candles_1h[-1]["close"]
+    pos = (price - val) / (vah - val) if vah > val else 0.5
+
+    if pos > 1.0:
+        zone = "above_value"
+    elif pos >= 0.5:
+        zone = "in_value_upper"
+    elif pos >= 0.0:
+        zone = "in_value_lower"
+    else:
+        zone = "below_value"
+
+    return {
+        "poc": poc,
+        "vah": vah,
+        "val": val,
+        "position": pos,
+        "zone": zone,
+        "price": price,
+        "high": float(price_high),
+        "low": float(price_low),
+    }
+
+
 def ict_analyze(candles_1h, candles_15m=None):
     """تحلیل کامل ICT و برگردوندن امتیاز و دلایل"""
     if not candles_1h or len(candles_1h) < 30:
@@ -615,6 +994,368 @@ def get_position_times():
     }
 
 
+def _find_1h_zones(candles_1h, current_price, lookback=40):
+    """
+    پیدا کردن زون‌های ساختاری 1 ساعته:
+      - FVG که هنوز پر نشده (fresh)
+      - Order Block که هنوز mitigation نشده
+    """
+    zones = {"bull_below": [], "bear_above": []}
+    if not candles_1h or len(candles_1h) < lookback + 3:
+        return zones
+
+    start = len(candles_1h) - lookback
+    n = len(candles_1h)
+
+    for i in range(max(2, start), n):
+        a, c = candles_1h[i - 2], candles_1h[i]
+        after = candles_1h[i + 1:]
+
+        # Bullish FVG: low[i] > high[i-2]
+        if c["low"] > a["high"]:
+            top, bottom = c["low"], a["high"]
+            filled = any(x["low"] <= bottom for x in after)
+            if not filled and top < current_price:
+                zones["bull_below"].append({"kind": "FVG", "top": top, "bottom": bottom, "index": i})
+
+        # Bearish FVG: high[i] < low[i-2]
+        if c["high"] < a["low"]:
+            top, bottom = a["low"], c["high"]
+            filled = any(x["high"] >= top for x in after)
+            if not filled and bottom > current_price:
+                zones["bear_above"].append({"kind": "FVG", "top": top, "bottom": bottom, "index": i})
+
+    # درخواست Order Block با تابع موجود
+    for ob in detect_order_blocks(candles_1h, "bullish", lookback):
+        after = candles_1h[ob["index"] + 1:] if ob.get("index") is not None else []
+        mitigated = any(x["low"] < ob["low"] for x in after)
+        if not mitigated and ob["high"] < current_price:
+            zones["bull_below"].append({"kind": "OB", "top": ob["high"], "bottom": ob["low"], "index": ob.get("index")})
+
+    for ob in detect_order_blocks(candles_1h, "bearish", lookback):
+        after = candles_1h[ob["index"] + 1:] if ob.get("index") is not None else []
+        mitigated = any(x["high"] > ob["high"] for x in after)
+        if not mitigated and ob["low"] > current_price:
+            zones["bear_above"].append({"kind": "OB", "top": ob["high"], "bottom": ob["low"], "index": ob.get("index")})
+
+    zones["bull_below"].sort(key=lambda z: -z["top"])
+    zones["bear_above"].sort(key=lambda z: z["bottom"])
+    return zones
+
+
+def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_level):
+    """
+    ساخت سطوح ورود/استاپ/تارگت بر پایه کندل 1 ساعته
+
+    برمی‌گردونه:
+      entry, stop, tps, label, note, detail
+    """
+    price = current
+    if price <= 0 or atr <= 0:
+        return None
+
+    live = candles_1h[-1]
+    prev = candles_1h[-2] if len(candles_1h) >= 2 else live
+    n = len(candles_1h)
+
+    # بافر ATR برای استاپ (بالای/زیر ساختار)
+    bufa = atr * 0.6
+    if direction == "LONG":
+        bufa = max(bufa, price * max_sl_pct / 100 * 0.35)
+    else:
+        bufa = max(bufa, price * max_sl_pct / 100 * 0.35)
+
+    zones = _find_1h_zones(candles_1h, price, 40)
+    poc = analyze_1h_poc(candles_1h)
+
+    supports = []
+    resistances = []
+    for i in range(max(0, n - 60), n - 1):
+        if candles_1h[i]["low"] < price * 0.9995:
+            supports.append(candles_1h[i]["low"])
+        if candles_1h[i]["high"] > price * 1.0005:
+            resistances.append(candles_1h[i]["high"])
+
+    def _merge(levels, tol):
+        if not levels:
+            return []
+        levels = sorted(levels)
+        merged = [levels[0]]
+        for lv in levels[1:]:
+            if abs(lv - merged[-1]) / max(merged[-1], 1e-9) > tol:
+                merged.append(lv)
+        return merged
+
+    supports = sorted(_merge(supports, 0.0035), reverse=True)  # نزدیک‌ترین اول
+    resistances = sorted(_merge(resistances, 0.0035))          # نزدیک‌ترین اول
+
+    min_stop_dist = max(price * 0.008, atr * 0.9)
+    min_tp_dist = max(price * 0.004, atr * 0.35)
+
+    # ---------------------------------------------------------------
+    if direction == "LONG":
+        current_bounce = not (live["close"] < live["open"])
+        pullback_level = None
+        pullback_kind = None
+
+        # اولویت: زون‌های تازه (FVG/OB) نزدیک قیمت > POC > حمایت 1H
+        for z in zones["bull_below"]:
+            mid = (z["top"] + z["bottom"]) / 2
+            dist_pct = (price - mid) / price * 100
+            if dist_pct <= 3.0 and (pullback_level is None or mid > pullback_level):
+                pullback_level, pullback_kind = mid, z["kind"]
+
+        if pullback_level is None and poc and poc["poc"] < price:
+            poc_dist = (price - poc["poc"]) / price * 100
+            if poc_dist <= 3.0:
+                pullback_level, pullback_kind = poc["poc"], "POC"
+
+        if pullback_level is None and supports:
+            closest_sup = supports[0]
+            if (price - closest_sup) / price * 100 <= 2.5:
+                pullback_level, pullback_kind = closest_sup, "حمایت 1H"
+
+        current_valid = True
+        if current_bounce:
+            candle_sl = min(live["low"], prev["low"]) - bufa
+            if (price - candle_sl) <= 2.5 * atr and (price - candle_sl) / price * 100 <= 3.0:
+                entry, label, note = price, "همین حالا", "کندل 1H در جهت سیگنال بسته شد - ورود فوری"
+                detail = "candle"
+            else:
+                current_valid = False
+        else:
+            current_valid = False
+
+        structure_sl = None
+        if poc and poc["val"] < price:
+            structure_sl = poc["val"] - atr * 0.25
+        if pullback_level and pullback_level - atr * 0.7 < price:
+            cand_sl = pullback_level - atr * 0.7
+            structure_sl = max(structure_sl, cand_sl) if structure_sl else cand_sl
+        if supports:
+            cand_sl = supports[0] - bufa * 0.8
+            if cand_sl < price - min_stop_dist:
+                structure_sl = max(structure_sl, cand_sl) if structure_sl else cand_sl
+
+        if structure_sl and price - structure_sl > 1.6 * atr:
+            structure_sl = max(structure_sl, price - 1.6 * atr)
+
+        if not current_valid or (structure_sl is None) or (price - structure_sl) < min_stop_dist:
+            if pullback_level and (price - pullback_level) / price * 100 >= 0.4:
+                entry = pullback_level
+                label = "پولبک" if pullback_kind in ("POC", "FVG", "OB") else "پولبک"
+                note = f"منتظر پولبک به {pullback_kind} - ورود روی سطح"
+                stop = entry - max(atr * 1.0, entry * 0.006, (entry - (structure_sl or entry - atr)) )
+                stop = min(stop, entry - min_stop_dist)
+                stop = max(stop, entry * (1 - max_sl_pct / 100))
+                detail = "pullback"
+            else:
+                entry = price
+                label = "همین حالا"
+                note = "ورود محدود - استاپ طبق ATR"
+                stop = price - max(atr * 1.1, min_stop_dist)
+                stop = max(stop, price * (1 - max_sl_pct / 100))
+                detail = "atr"
+        else:
+            entry = price
+            stop = structure_sl
+            label = "همین حالا"
+            note = "استاپ زیر ساختار 1H"
+            detail = "structure"
+
+        targets = []
+        if TAKE_PROFIT_MODE_STRUCTURE:
+            for r in resistances:
+                if r > entry + min_tp_dist:
+                    # TP1 نباید بیش از ~2.5 ATR از entry فاصله بگیره (سریع در سود باش)
+                    if not targets and (r - entry) > atr * 2.5:
+                        continue
+                    targets.append(r)
+                if len(targets) >= 3:
+                    break
+
+        # اگر کمتر از 3 سطح ساختاری بود، بقیه رو با درصدهای سود پر کن
+        _fallback = [entry * (1 + r / 100) for r in TP_DEFAULT_RATIOS]
+        for fb in _fallback:
+            if len(targets) >= 3:
+                break
+            if fb > entry * 1.002 and all(abs(fb - t) / entry > 0.002 for t in targets):
+                targets.append(fb)
+        targets = sorted(targets)[:3]
+
+        entry = float(entry)
+        stop = float(stop)
+        targets = [float(t) for t in targets]
+
+    else:  # SHORT
+        current_bounce = not (live["close"] > live["open"])
+        pullback_level = None
+        pullback_kind = None
+
+        # اولویت: زون‌های تازه (FVG/OB) نزدیک قیمت > POC > مقاومت 1H
+        for z in zones["bear_above"]:
+            mid = (z["top"] + z["bottom"]) / 2
+            dist_pct = (mid - price) / price * 100
+            if dist_pct <= 3.0 and (pullback_level is None or mid < pullback_level):
+                pullback_level, pullback_kind = mid, z["kind"]
+
+        if pullback_level is None and poc and poc["poc"] > price:
+            poc_dist = (poc["poc"] - price) / price * 100
+            if poc_dist <= 3.0:
+                pullback_level, pullback_kind = poc["poc"], "POC"
+
+        if pullback_level is None and resistances:
+            closest_res = resistances[0]
+            if (closest_res - price) / price * 100 <= 2.5:
+                pullback_level, pullback_kind = closest_res, "مقاومت 1H"
+
+        current_valid = True
+        if current_bounce:
+            candle_sl = max(live["high"], prev["high"]) + bufa
+            if (candle_sl - price) <= 2.5 * atr and (candle_sl - price) / price * 100 <= 3.0:
+                entry, label, note = price, "همین حالا", "کندل 1H در جهت سیگنال بسته شد - ورود فوری"
+                detail = "candle"
+            else:
+                current_valid = False
+        else:
+            current_valid = False
+
+        structure_sl = None
+        if poc and poc["vah"] > price:
+            structure_sl = poc["vah"] + atr * 0.25
+        if pullback_level and pullback_level + atr * 0.7 > price:
+            cand_sl = pullback_level + atr * 0.7
+            structure_sl = min(structure_sl, cand_sl) if structure_sl else cand_sl
+        if resistances:
+            cand_sl = resistances[0] + bufa * 0.8
+            if cand_sl > price + min_stop_dist:
+                structure_sl = min(structure_sl, cand_sl) if structure_sl else cand_sl
+
+        if structure_sl and structure_sl - price > 1.6 * atr:
+            structure_sl = min(structure_sl, price + 1.6 * atr)
+
+        if not current_valid or (structure_sl is None) or (structure_sl - price) < min_stop_dist:
+            if pullback_level and (pullback_level - price) / price * 100 >= 0.4:
+                entry = pullback_level
+                label = "پولبک"
+                note = f"منتظر پولبک به {pullback_kind} - ورود روی سطح"
+                stop = entry + max(atr * 1.0, entry * 0.006)
+                stop = max(stop, entry + min_stop_dist)
+                stop = min(stop, entry * (1 + max_sl_pct / 100))
+                detail = "pullback"
+            else:
+                entry = price
+                label = "همین حالا"
+                note = "ورود محدود - استاپ طبق ATR"
+                stop = price + max(atr * 1.1, min_stop_dist)
+                stop = min(stop, price * (1 + max_sl_pct / 100))
+                detail = "atr"
+        else:
+            entry = price
+            stop = structure_sl
+            label = "همین حالا"
+            note = "استاپ بالای ساختار 1H"
+            detail = "structure"
+
+        targets = []
+        if TAKE_PROFIT_MODE_STRUCTURE:
+            for s in supports:
+                if s < entry - min_tp_dist:
+                    if not targets and (entry - s) > atr * 2.5:
+                        continue
+                    targets.append(s)
+                if len(targets) >= 3:
+                    break
+
+        _fallback = [entry * (1 - r / 100) for r in TP_DEFAULT_RATIOS]
+        for fb in _fallback:
+            if len(targets) >= 3:
+                break
+            if fb > 0 and fb < entry * 0.998 and all(abs(fb - t) / entry > 0.002 for t in targets):
+                targets.append(fb)
+        targets = sorted(targets, reverse=True)[:3]
+
+        entry = float(entry)
+        stop = float(stop)
+        targets = [float(t) for t in targets]
+
+    # ---------- پاکسازی و اعتبارسنجی ----------
+    if direction == "LONG":
+        if stop >= entry:
+            stop = entry - max(atr * 1.2, min_stop_dist)
+        if (entry - stop) / entry * 100 > max_sl_pct:
+            stop = entry * (1 - max_sl_pct / 100)
+        targets = [t for t in targets if t > entry * 1.002]
+        targets = sorted(set(round(t, 8) for t in targets))
+        while len(targets) < 3:
+            base = targets[-1] if targets else entry
+            targets.append(round(max(base * 1.02, base + atr), 8))
+        targets = targets[:3]
+    else:
+        if stop <= entry:
+            stop = entry + max(atr * 1.2, min_stop_dist)
+        if (stop - entry) / entry * 100 > max_sl_pct:
+            stop = entry * (1 + max_sl_pct / 100)
+        targets = [t for t in targets if 0 < t < entry * 0.998]
+        targets = sorted(set(round(t, 8) for t in targets), reverse=True)
+        while len(targets) < 3:
+            base = targets[-1] if targets else entry
+            targets.append(round(max(base * 0.98, base - atr), 8))
+        targets = targets[:3]
+
+    return {
+        "entry": round(entry, 8),
+        "stop": round(stop, 8),
+        "targets": [round(t, 8) for t in targets],
+        "label": label,
+        "note": note,
+        "detail": detail,
+        "key_level": pullback_level,
+        "poc": poc,
+    }
+
+
+
+def _path_obstacles(candles_1h, direction, entry, tp1, atr, lookback=40):
+    """
+    آیا بین entry و TP1 یک سقف/کف مخالف 1H قرار داره که راه رو سد کنه؟
+
+    منطق: فقط سطوحی مانع حساب می‌شن که
+      - از entry تا TP1 در مسیر باشن
+      - واقعاً تازه و دست‌نخورده باشن (سقف/کف swing قابل توجه)
+      - فاصله‌شون از TP1 کمتر از نویز ATR نباشه
+    """
+    if not candles_1h or tp1 <= 0 or entry <= 0 or atr <= 0:
+        return []
+    try:
+        recent = candles_1h[-lookback:-1]
+        if not recent:
+            return []
+
+        if direction == "LONG":
+            lo, hi = entry, tp1
+            head = [c["high"] for c in recent]
+            obs = []
+            for i in range(1, len(head) - 1):
+                # سقف swing محلی: بالاتر از همسایه‌ها
+                if head[i] > head[i - 1] and head[i] >= head[i + 1]:
+                    if lo + atr * 0.8 < head[i] < hi - atr * 0.5:
+                        obs.append(head[i])
+            # فقط نزدیک‌ترین مانع واقعی برمی‌گرده
+            return [min(obs)] if obs else []
+        else:
+            lo, hi = tp1, entry
+            lows = [c["low"] for c in recent]
+            obs = []
+            for i in range(1, len(lows) - 1):
+                if lows[i] < lows[i - 1] and lows[i] <= lows[i + 1]:
+                    if lo + atr * 0.5 < lows[i] < hi - atr * 0.8:
+                        obs.append(lows[i])
+            return [max(obs)] if obs else []
+    except Exception:
+        return []
+
+
 class SignalEngine:
     """موتور ترکیب سیگنال‌ها و تولید سیگنال نهایی"""
 
@@ -635,23 +1376,54 @@ class SignalEngine:
         """
         اسکن سریع - فقط با klines 1h (1 API call)
         برای فیلتر اولیه از بین صدها ارز
+        
+        بهبود‌ها:
+        - بررسی volume spike (آیا حجم الان بیشتر از میانگینه؟)
+        - momentum check (3 کندل اخیر)
+        - RSI extremes (overbought/oversold)
+        - EMA position (قیمت بالا/پایین EMA20)
+        - spread filter (نوسان کافی برای سود)
+        
         برمی‌گردونه: (symbol, base, is_shitcoin, quick_score, direction_hint)
         یا None اگه داده ناکافی باشه
         """
         try:
-            candles_1h = self.market.get_candles(symbol, "1h", 100)
+            candles_1h = self.market.get_candles_enhanced(symbol, "1h", 100)
             if not candles_1h or len(candles_1h) < 20:
                 return None
 
-            # تحلیل سریع order flow
+            current_price = candles_1h[-1]["close"]
+
+            # === 1. تحلیل سریع order flow ===
             of_result = self.order_flow.analyze_candle_flow(candles_1h)
             of_score = of_result.get("score", 50)
             of_trend = of_result.get("trend", "neutral")
 
-            # تحلیل سریع liquidity
-            sr = self.liquidity.find_support_resistance(candles_1h)
-            current_price = candles_1h[-1]["close"]
+            # === 2. Volume Spike Detection ===
+            # آیا حجم فعلی بیشتر از میانگینه؟ (نشونه فعالیت نهادی)
+            recent_vol = [c["volume"] for c in candles_1h[-20:]]
+            avg_vol = sum(recent_vol) / len(recent_vol) if recent_vol else 0
+            current_vol = candles_1h[-1]["volume"]
+            vol_spike_ratio = current_vol / avg_vol if avg_vol > 0 else 0
+            vol_spike = vol_spike_ratio > 1.5  # حجم 1.5x میانگین
 
+            # === 3. Momentum Check (3 کندل اخیر) ===
+            last_3 = candles_1h[-3:]
+            momentum = (last_3[-1]["close"] - last_3[0]["open"]) / last_3[0]["open"] * 100 if last_3[0]["open"] > 0 else 0
+            # momentum > 1% = صعودی قوی, < -1% = نزولی قوی
+
+            # === 4. RSI Calculation (fast) ===
+            rsi = self._quick_rsi(candles_1h, 14)
+            rsi_bullish = rsi < 35  # oversold = خرید
+            rsi_bearish = rsi > 65  # overbought = فروش
+
+            # === 5. EMA Position ===
+            closes = [c["close"] for c in candles_1h]
+            ema20 = self._quick_ema(closes, 20)
+            above_ema = current_price > ema20 if ema20 else True
+
+            # === 6. liquidity سریع ===
+            sr = self.liquidity.find_support_resistance(candles_1h)
             liq_score = 50
             direction_hint = "NEUTRAL"
 
@@ -669,32 +1441,85 @@ class SignalEngine:
                     liq_score -= 15
                     direction_hint = "SHORT"
 
-            # CVD سریع
+            # === 7. CVD سریع ===
             cvd = self.whale.analyze_cvd(candles_1h)
             cvd_score = cvd.get("score", 50)
+            cvd_div = cvd.get("cvd_divergence", "none")
 
-            # ناهنجاری حجم
+            # === 8. ناهنجاری حجم ===
             vol_anomalies = self.whale.scan_volume_anomalies(candles_1h)
             vol_trend = vol_anomalies.get("trend", "neutral")
 
-            # امتیاز سریع
-            quick_score = (of_score + liq_score + cvd_score) / 3
+            # === ترکیب امتیاز با وزن ===
+            quick_score = (
+                of_score * 0.25 +
+                liq_score * 0.20 +
+                cvd_score * 0.15 +
+                (60 if vol_spike else 45) * 0.15 +  # volume spike = important
+                (60 if abs(momentum) > 1 else 45) * 0.10 +  # momentum
+                (65 if rsi_bullish else 35 if rsi_bearish else 50) * 0.15  # RSI
+            )
 
-            # تنظیم direction با order flow
-            if of_trend == "bullish" and direction_hint != "SHORT":
+            # === تنظیم direction با چندین فاکتور ===
+            # *** کندل 1H فرمانده است ***
+            mom = analyze_1h_momentum(candles_1h)
+            if mom["bias"] == "bullish":
                 direction_hint = "LONG"
-            elif of_trend == "bearish" and direction_hint != "LONG":
+            elif mom["bias"] == "bearish":
                 direction_hint = "SHORT"
-            elif vol_trend == "buy" and direction_hint == "NEUTRAL":
-                direction_hint = "LONG"
-            elif vol_trend == "sell" and direction_hint == "NEUTRAL":
-                direction_hint = "SHORT"
+            else:
+                # 1H خنثی = سیگنال نخواهد داشت، قبل از اسکن عمیق رد کن
+                return None
+
+            # امتیاز: 1H وزن غالب دارد
+            quick_score = mom["bias_score"] * 0.45 + quick_score * 0.55
+
+            # اگر کندل 1H جاری خلاف جهت bias حرکت کند، امتیاز کم
+            if mom.get("candle_dir") not in (mom["bias"], "neutral"):
+                quick_score -= 8
+
+            if vol_spike:
+                quick_score += 5
 
             return (symbol, base, is_shitcoin, quick_score, direction_hint)
 
         except Exception as e:
             logger.debug(f"خطا در quick_scan {symbol}: {e}")
             return None
+
+    @staticmethod
+    def _quick_rsi(candles, period=14):
+        """محاسبه سریع RSI"""
+        if len(candles) < period + 1:
+            return 50.0
+        gains = []
+        losses = []
+        for i in range(1, len(candles)):
+            change = candles[i]["close"] - candles[i-1]["close"]
+            if change > 0:
+                gains.append(change)
+                losses.append(0)
+            else:
+                gains.append(0)
+                losses.append(abs(change))
+        # Simple average
+        avg_gain = sum(gains[-period:]) / period
+        avg_loss = sum(losses[-period:]) / period
+        if avg_loss == 0:
+            return 100.0
+        rs = avg_gain / avg_loss
+        return 100 - (100 / (1 + rs))
+
+    @staticmethod
+    def _quick_ema(values, period):
+        """محاسبه سریع EMA"""
+        if len(values) < period:
+            return None
+        multiplier = 2 / (period + 1)
+        ema = sum(values[:period]) / period
+        for v in values[period:]:
+            ema = v * multiplier + ema * (1 - multiplier)
+        return ema
 
     def scan_symbol(self, symbol, base=None, is_shitcoin=False):
         """
@@ -711,10 +1536,10 @@ class SignalEngine:
         (حداقل سود بالاتر، استاپ عریض‌تر)
         """
         try:
-            # دریافت داده‌ها
-            candles_1h = self.market.get_candles(symbol, "1h", 200)
-            candles_15m = self.market.get_candles(symbol, "15m", 200)
-            candles_4h = self.market.get_candles(symbol, "4h", 200)
+            # دریافت داده‌ها (Futures API اولویت - takerBuyVolume واقعی)
+            candles_1h = self.market.get_candles_enhanced(symbol, "1h", 200)
+            candles_15m = self.market.get_candles_enhanced(symbol, "15m", 200)
+            candles_4h = self.market.get_candles_enhanced(symbol, "4h", 200)
 
             if not candles_1h or len(candles_1h) < 20:
                 logger.debug(f"داده ناکافی برای {symbol}")
@@ -766,7 +1591,7 @@ class SignalEngine:
             )
 
             # تحلیل زمینه بازار (BTC Trend + Market Regime + Correlation)
-            btc_candles = self.market.get_candles("BTCUSDT", "1h", 200)
+            btc_candles = self.market.get_candles_enhanced("BTCUSDT", "1h", 200)
             market_ctx = self.market_context.analyze(
                 symbol_candles=candles_1h,
                 btc_candles=btc_candles if btc_candles else None,
@@ -1141,8 +1966,14 @@ class SignalEngine:
             scores.append(("Funding/OI", funding_score))
             reasons.extend(funding_signals[:2])
 
-        # === تصمیم نهایی با امتیازدهی وزن‌دار ===
-        # Weighted scoring system
+        # ==================================================================
+        # === تصمیم نهایی - کندل 1 ساعته فرمانده است ===
+        # قانون: سیگنال فقط وقتی صادر می‌شه که جهت سیگنال با کندل 1H یکی باشه
+        # ==================================================================
+
+        mom_1h = analyze_1h_momentum(candles_1h)
+
+        # امتیاز امتیازدهی وزن‌دار (فقط برای کیفیت، نه جهت)
         weights = {
             "Order Flow": 1.5,
             "Trade Flow": 1.0,
@@ -1150,35 +1981,77 @@ class SignalEngine:
             "Order Book": 1.0,
             "Whale": 1.0,
             "CVD": 1.2,
-            "4H Trend": 1.3,
-            "ICT": 1.5,
-            "WhaleHunter": 1.2,
-            "PreMovement": 1.5,
-            "OF Matrix": 1.3,
+            "4H Trend": 1.2,
+            "ICT": 1.2,
+            "WhaleHunter": 1.1,
+            "PreMovement": 1.2,
+            "OF Matrix": 1.2,
             "ZoneHunter": 1.0,
-            "Market Context": 2.0,  # Highest weight - BTC is king
-            "Funding/OI": 1.3,
+            "Market Context": 1.6,
+            "Funding/OI": 1.2,
+            "1H Momentum": 3.0,  # بالاترین وزن - کندل 1H فرمانده است
         }
-        
-        weighted_sum = 0
-        weight_total = 0
-        for name, score in scores:
+
+        scores.append(("1H Momentum", mom_1h["bias_score"]))
+
+        weighted_sum = 0.0
+        weight_total = 0.0
+        for name, sc in scores:
             w = weights.get(name, 1.0)
-            weighted_sum += score * w
+            weighted_sum += sc * w
             weight_total += w
-        
-        total_score = weighted_sum / weight_total if weight_total > 0 else 50
 
-        # تعیین جهت
-        # با داده KuCoin (100 ترید، تخمین takerBuyVolume)، آستانه رأی پایین‌تر
-        vote_threshold = 2  # هم برای شت‌کوین هم ارز اصلی - 2 رأی کافیه
+        total_score = weighted_sum / weight_total if weight_total > 0 else 50.0
 
-        if direction_votes["LONG"] >= vote_threshold and direction_votes["LONG"] > direction_votes["SHORT"]:
+        # --- جهت: بایاس 1H تعیین‌کننده است ---
+        if mom_1h["bias"] == "bullish":
             direction = "LONG"
-        elif direction_votes["SHORT"] >= vote_threshold and direction_votes["SHORT"] > direction_votes["LONG"]:
+        elif mom_1h["bias"] == "bearish":
             direction = "SHORT"
         else:
             direction = "NEUTRAL"
+
+        # آرا فقط می‌تونن تایید یا وتو کنن (نه تعیین جهت)
+        if direction != "NEUTRAL":
+            opposite_votes = direction_votes["SHORT"] if direction == "LONG" else direction_votes["LONG"]
+            same_votes = direction_votes["LONG"] if direction == "LONG" else direction_votes["SHORT"]
+
+            if same_votes <= opposite_votes:
+                reasons.append(
+                    f"🚫 سیگنال {direction} رد شد: آرا مخالف بیشتر است "
+                    f"(موافق {same_votes:.0f} / مخالف {opposite_votes:.0f})"
+                )
+                direction = "NEUTRAL"
+
+        reasons.extend([f"1H: {r}" for r in mom_1h.get("reasons", [])])
+
+        # --- چک نهایی هم‌جهتی کندل 1 ساعته ---
+        consistency = check_1h_direction_consistency(candles_1h, direction, mom_1h) if direction != "NEUTRAL" else {
+            "ok": False, "reasons": ["جهت 1H خنثی است"], "block": "neutral", "score_adj": 0
+        }
+
+        if direction == "NEUTRAL" or not consistency["ok"]:
+            reasons.extend(consistency["reasons"])
+            reasons.append(f"سیگنال رد شد: امتیاز={total_score:.0f}")
+            return {
+                "symbol": symbol,
+                "base": base or symbol,
+                "direction": "NEUTRAL",
+                "score": total_score,
+                "reasons": reasons,
+                "is_shitcoin": is_shitcoin,
+                "analysis": {
+                    "order_flow": of_result,
+                    "momentum_1h": mom_1h,
+                    "block": consistency.get("block"),
+                    "scores": scores,
+                },
+            }
+
+        # پاداش/جریمه کیفیت بر اساس قدرت 1H
+        total_score += consistency.get("score_adj", 0)
+        total_score = max(0.0, min(100.0, total_score))
+        reasons.append(consistency["reasons"][-1])
 
         # برای فیوچر، حداقل امتیاز سخت‌گیرانه‌تر (جلوگیری از استاپ/لیکویید)
         if SIGNAL_TYPE == "futures":
@@ -1225,25 +2098,13 @@ class SignalEngine:
                 },
             }
         
-        # Direction must match ICT direction for confirmation
+        # Direction must match ICT direction (1H is the authority, ICT adjusts)
         if ict_direction != "NEUTRAL" and direction != ict_direction:
-            reasons.append(f"سیگنال رد شد: جهت ({direction}) با ICT ({ict_direction}) همخوانی ندارد")
-            return {
-                "symbol": symbol,
-                "base": base or symbol,
-                "direction": "NEUTRAL",
-                "score": total_score,
-                "reasons": reasons,
-                "is_shitcoin": is_shitcoin,
-                "analysis": {
-                    "order_flow": of_result,
-                    "liquidity": sr,
-                    "whale": whale_trades,
-                    "cvd": cvd,
-                    "scores": scores,
-                    "ict": ict_result,
-                },
-            }
+            reasons.append(
+                f"⚠️ ICT جهت مخالف ({ict_direction}) - ولی کندل 1H {direction} است. "
+                f"امتیاز ICT کم شد و وزن 1H غالب است"
+            )
+            total_score -= 5.0
         
         # === Market Context Direction Filter ===
         if market_context and direction != "NEUTRAL":
@@ -1282,11 +2143,11 @@ class SignalEngine:
         last_body_pct = abs(last_candle["close"] - last_candle["open"]) / last_candle["open"] * 100
         prev_body_pct = abs(prev_candle["close"] - prev_candle["open"]) / prev_candle["open"] * 100
         
-        # For LONG: don't enter after huge green candle
+        # برای LONG: بعد از کندل غول‌پیکر سبز نپر تو (FOMO)
         if direction == "LONG":
             last_green = last_candle["close"] > last_candle["open"]
-            if last_green and last_body_pct > (5.0 if is_shitcoin else 3.0):
-                reasons.append(f"سیگنال رد شد: کندل قبلی خیلی بزرگ بود ({last_body_pct:.1f}%) - FOMO!")
+            if last_green and last_body_pct > MAX_1H_CHASE_BODY_PCT * 2.2:
+                reasons.append(f"سیگنال رد شد: کندل 1H خیلی بزرگ بود ({last_body_pct:.1f}%) - FOMO!")
                 reasons.append("💡 صبر کن برای پولبک، الان ورود = استاپ خوردن")
                 return {
                     "symbol": symbol,
@@ -1298,11 +2159,11 @@ class SignalEngine:
                     "analysis": {"fomo": True, "last_candle_body": last_body_pct},
                 }
         
-        # For SHORT: don't enter after huge red candle
+        # برای SHORT: بعد از کندل غول‌پیکر قرمز نپر تو
         if direction == "SHORT":
             last_red = last_candle["close"] < last_candle["open"]
-            if last_red and last_body_pct > (5.0 if is_shitcoin else 3.0):
-                reasons.append(f"سیگنال رد شد: کندل قبلی خیلی بزرگ بود ({last_body_pct:.1f}%) - FOMO!")
+            if last_red and last_body_pct > MAX_1H_CHASE_BODY_PCT * 2.2:
+                reasons.append(f"سیگنال رد شد: کندل 1H خیلی بزرگ بود ({last_body_pct:.1f}%) - FOMO!")
                 reasons.append("💡 صبر کن برای پولبک، الان ورود = استاپ خوردن")
                 return {
                     "symbol": symbol,
@@ -1315,14 +2176,68 @@ class SignalEngine:
                 }
 
         # === محاسبه Entry, SL, TP, Leverage ===
-        entry, stop_loss, take_profits, rr, expected_profit, leverage = self._calculate_levels(
-            current_price, direction, sr, pools, book_walls, is_shitcoin
+        # ورود هوشمند بر اساس POC, FVG, OB, حمایت/مقاومت
+        levels_result = self._calculate_levels(
+            current_price, direction, sr, pools, book_walls, is_shitcoin,
+            candles_1h=candles_1h, candles_15m=candles_15m, ict_result=ict_result
         )
+        entry, stop_loss, take_profits, rr, expected_profit, leverage, entry_info = levels_result
+
+        # --- اعتبارسنجی ورود بر پایه کندل 1 ساعته ---
+        atr_1h = calc_atr(candles_1h, 14)
+        if atr_1h <= 0:
+            atr_1h = current_price * 0.012
+        atr_pct_1h = atr_1h / entry * 100 if entry > 0 else 0
+
+        tp1_dist = abs(take_profits[0] - entry) / entry * 100 if take_profits and entry > 0 else 0
+        sl_dist = abs(entry - stop_loss) / entry * 100 if entry > 0 else 0
+
+        # TP1 باید حداقل نصف ATR 1H فاصله داشته باشه (سود سریع ولی واقعی)
+        min_tp1 = max(0.5, atr_pct_1h * 0.5)
+        if tp1_dist < min_tp1:
+            reasons.append(f"TP1 خیلی نزدیک ({tp1_dist:.2f}% < {min_tp1:.2f}%) - سیگنال رد شد")
+            return {
+                "symbol": symbol,
+                "base": base or symbol,
+                "direction": "NEUTRAL",
+                "score": total_score,
+                "reasons": reasons,
+                "is_shitcoin": is_shitcoin,
+                "analysis": {"scores": scores, "reject": "tp1_too_close"},
+            }
+
+        # استاپ باید حداقل 60% ATR 1H باشه وگرنه نویز می‌خوردش
+        min_sl = max(0.6, atr_pct_1h * 0.6)
+        if sl_dist < min_sl:
+            reasons.append(f"استاپ خیلی نزدیک ({sl_dist:.2f}% < {min_sl:.2f}%) - خطر stop hunting - سیگنال رد شد")
+            return {
+                "symbol": symbol,
+                "base": base or symbol,
+                "direction": "NEUTRAL",
+                "score": total_score,
+                "reasons": reasons,
+                "is_shitcoin": is_shitcoin,
+                "analysis": {"scores": scores, "reject": "sl_too_close"},
+            }
+
+        # --- تایید نهایی: مسیر entry تا TP1 نباید مانع ساختاری داشته باشه ---
+        obstacles = _path_obstacles(candles_1h, direction, entry, take_profits[0], atr_1h)
+        if obstacles:
+            reasons.append(f"🚫 مانع ساختاری در مسیر TP1: {obstacles[0]:.6f} - سیگنال رد شد")
+            return {
+                "symbol": symbol,
+                "base": base or symbol,
+                "direction": "NEUTRAL",
+                "score": total_score,
+                "reasons": reasons,
+                "is_shitcoin": is_shitcoin,
+                "analysis": {"scores": scores, "reject": "obstacle"},
+            }
 
         # معیارهای متفاوت برای فیوچر vs spot، و شت‌کوین vs اصلی
         if SIGNAL_TYPE == "futures":
-            min_rr = 1.5  # حداقل R:R برای فیوچر (کاهش برای سیگنال‌های بیشتر)
-            min_profit = MIN_FUTURES_PROFIT_SHITCOIN if is_shitcoin else MIN_FUTURES_PROFIT_MAIN
+            min_rr = 1.0
+            min_profit = 3.0 if not is_shitcoin else 4.0
         else:
             min_rr = 1.2 if is_shitcoin else MIN_RISK_REWARD
             min_profit = MIN_TARGET_PROFIT_SHITCOIN if is_shitcoin else MIN_TARGET_PROFIT
@@ -1363,6 +2278,9 @@ class SignalEngine:
             "expected_profit_pct": expected_profit,
             "current_price": current_price,
             "leverage": leverage,
+            "entry_info": entry_info,
+            "momentum_1h": mom_1h,
+            "timeframe_base": PRIMARY_TIMEFRAME,
             "reasons": reasons,
             "timestamp": time.time(),
             "entry_time": format_persian_time(time.time()),
@@ -1404,101 +2322,164 @@ class SignalEngine:
             },
         }
 
-    def _calculate_levels(self, current_price, direction, sr, pools, book_walls, is_shitcoin=False):
-        """محاسبه دقیق Entry, Stop Loss, Take Profit برای سیگنال فیوچر"""
+    def _calculate_poc(self, candles, bins=50):
+        """
+        محاسبه Point of Control (POC) از Volume Profile
+        POC = سطح قیمتی که بیشترین حجم معاملات در آن انجام شده
+        
+        بازگشت: dict با poc, vah (Value Area High), val (Value Area Low)
+        """
+        if not candles or len(candles) < 20:
+            return None
 
-        # برای فیوچر: استاپ‌های تighter برای جلوگیری از لیکویید شدن
+        prices = []
+        volumes = []
+        for c in candles[-100:]:  # آخرین 100 کندل
+            # حجم رو بین high و low توزیع می‌کنیم
+            price_range = c["high"] - c["low"]
+            if price_range <= 0:
+                continue
+            # قیمت‌های نمونه‌برداری شده در محدوده کندل
+            n_samples = max(1, int(c["volume"] / max(volumes[-1] if volumes else 1, 1)))
+            prices.append(c["close"])
+            volumes.append(c["volume"])
+
+        if len(prices) < 10:
+            return None
+
+        import numpy as np
+        prices = np.array(prices)
+        volumes = np.array(volumes)
+
+        # ساخت Volume Profile با bins
+        price_min = prices.min()
+        price_max = prices.max()
+        if price_max == price_min:
+            return {"poc": float(prices[0]), "vah": float(prices[0]), "val": float(prices[0])}
+
+        bin_edges = np.linspace(price_min, price_max, bins + 1)
+        bin_indices = np.digitize(prices, bin_edges) - 1
+        bin_indices = np.clip(bin_indices, 0, bins - 1)
+
+        volume_profile = np.zeros(bins)
+        for i, vi in enumerate(bin_indices):
+            volume_profile[vi] += volumes[i]
+
+        # POC = bin با بیشترین حجم
+        poc_bin = np.argmax(volume_profile)
+        poc = (bin_edges[poc_bin] + bin_edges[poc_bin + 1]) / 2
+
+        # Value Area: 70% حجم اطراف POC
+        total_vol = volume_profile.sum()
+        if total_vol == 0:
+            return {"poc": float(poc), "vah": float(poc), "val": float(poc)}
+
+        target_vol = total_vol * 0.70
+        current_vol = volume_profile[poc_bin]
+        low_bin = poc_bin
+        high_bin = poc_bin
+
+        while current_vol < target_vol and (low_bin > 0 or high_bin < bins - 1):
+            # گسترش به هر دو طرف
+            extend_down = volume_profile[low_bin - 1] if low_bin > 0 else 0
+            extend_up = volume_profile[high_bin + 1] if high_bin < bins - 1 else 0
+
+            if extend_down >= extend_up and low_bin > 0:
+                low_bin -= 1
+                current_vol += extend_down
+            elif high_bin < bins - 1:
+                high_bin += 1
+                current_vol += extend_up
+            else:
+                break
+
+        vah = float(bin_edges[min(high_bin + 1, bins)])
+        val = float(bin_edges[low_bin])
+
+        return {"poc": float(poc), "vah": vah, "val": val}
+
+    def _calculate_levels(self, current_price, direction, sr, pools, book_walls,
+                          is_shitcoin=False, candles_1h=None, candles_15m=None,
+                          ict_result=None):
+        """
+        محاسبه هوشمند Entry / Stop / Targets - کاملاً بر پایه کندل 1 ساعته
+
+        قوانین:
+          1. اگر کندل 1H جاری در جهت سیگنال حرکت کرده => ورود فوری با استاپ زیر/بالای همان کندل
+          2. وگرنه => ورود روی پولبک به POC / FVG / OB / حمایت-مقاومت 1H
+          3. استاپ همیشه پشت ساختار 1H (نه درصد دلبخواه)
+          4. تارگت‌ها روی سطوح واقعی 1H (نه ضریب ریسک)
+        """
         if SIGNAL_TYPE == "futures":
             max_sl_pct = MAX_FUTURES_STOP_PCT_SHITCOIN if is_shitcoin else MAX_FUTURES_STOP_PCT_MAIN
-            sl_buffer = 1.0  # بافر کمتر برای فیوچر
         else:
             max_sl_pct = MAX_STOP_LOSS_PCT * 2 if is_shitcoin else MAX_STOP_LOSS_PCT
-            sl_buffer = STOP_LOSS_BUFFER * 2 if is_shitcoin else STOP_LOSS_BUFFER
 
-        nearest_support = sr.get("nearest_support")
-        nearest_resistance = sr.get("nearest_resistance")
+        atr = calc_atr(candles_1h, 14) if candles_1h else 0.0
+        if atr <= 0:
+            atr = current_price * 0.012
 
-        if direction == "LONG":
-            # ورود: قیمت فعلی
+        bars = TP_BARS_1H
+
+        levels = _build_levels(
+            candles_1h, direction, current_price, atr, max_sl_pct, bars
+        )
+
+        if levels is None:
             entry = current_price
-
-            # استاپ: زیر حمایت نزدیک + بافر
-            if nearest_support and nearest_support < current_price:
-                support_dist_pct = (current_price - nearest_support) / current_price * 100
-                if support_dist_pct <= max_sl_pct:
-                    stop_loss = nearest_support * (1 - sl_buffer / 100)
-                else:
-                    stop_loss = current_price * (1 - max_sl_pct / 100)
+            risk = current_price * 0.02
+            stop = entry - risk if direction == "LONG" else entry + risk
+            ratios = TP_DEFAULT_RATIOS
+            if direction == "LONG":
+                targets = [entry * (1 + r / 100) for r in ratios]
             else:
-                stop_loss = current_price * (1 - max_sl_pct / 100)
+                targets = [entry * (1 - r / 100) for r in ratios]
+            label, note, detail = "همین حالا", "استاپ پیش‌فرض", "fallback"
+            key_level, poc = None, None
+        else:
+            entry = levels["entry"]
+            stop = levels["stop"]
+            targets = levels["targets"]
+            label = levels["label"]
+            note = levels["note"]
+            detail = levels["detail"]
+            key_level = levels["key_level"]
+            poc = levels["poc"]
 
-            # اگه دیوار خرید قوی در order book هست
-            bid_walls = book_walls.get("bid_walls", [])
-            if bid_walls:
-                strongest_wall = bid_walls[0]
-                if strongest_wall["price"] < current_price and strongest_wall["price"] > stop_loss:
-                    stop_loss = min(stop_loss, strongest_wall["price"] * 0.995)
-
-            # محاسبه ریسک
-            risk = entry - stop_loss
-            if risk <= 0 or entry <= 0:
-                # اگه ریسک صفر یا منفی باشه، استاپ پیش‌فرض
-                stop_loss = entry * 0.97 if direction == "LONG" else entry * 1.03
-                risk = abs(entry - stop_loss)
-
-            # Take Profit - برای فیوچر اهداف بالاتر
-            if SIGNAL_TYPE == "futures":
-                tp_ratios = FUTURES_TP_RATIOS_SHITCOIN if is_shitcoin else FUTURES_TP_RATIOS
-            else:
-                tp_ratios = [2.0, 4.0, 7.0] if is_shitcoin else TP_RATIOS
-            take_profits = []
-            for ratio in tp_ratios[:TP_LEVELS]:
-                tp = entry + (risk * ratio)
-                take_profits.append(round(tp, 8))
-
-            expected_profit = (take_profits[-1] - entry) / entry * 100 if entry > 0 else 0
-
-        else:  # SHORT
-            entry = current_price
-
-            # استاپ: بالای مقاومت نزدیک + بافر
-            if nearest_resistance and nearest_resistance > current_price:
-                resistance_dist_pct = (nearest_resistance - current_price) / current_price * 100
-                if resistance_dist_pct <= max_sl_pct:
-                    stop_loss = nearest_resistance * (1 + sl_buffer / 100)
-                else:
-                    stop_loss = current_price * (1 + max_sl_pct / 100)
-            else:
-                stop_loss = current_price * (1 + max_sl_pct / 100)
-
-            ask_walls = book_walls.get("ask_walls", [])
-            if ask_walls:
-                strongest_wall = ask_walls[0]
-                if strongest_wall["price"] > current_price and strongest_wall["price"] < stop_loss:
-                    stop_loss = max(stop_loss, strongest_wall["price"] * 1.005)
-
-            risk = stop_loss - entry
-            if risk <= 0 or entry <= 0:
-                stop_loss = entry * 1.03
-                risk = stop_loss - entry
-
-            if SIGNAL_TYPE == "futures":
-                tp_ratios = FUTURES_TP_RATIOS_SHITCOIN if is_shitcoin else FUTURES_TP_RATIOS
-            else:
-                tp_ratios = [2.0, 4.0, 7.0] if is_shitcoin else TP_RATIOS
-            take_profits = []
-            for ratio in tp_ratios[:TP_LEVELS]:
-                tp = entry - (risk * ratio)
-                take_profits.append(round(tp, 8))
-
-            expected_profit = (entry - take_profits[-1]) / entry * 100 if entry > 0 else 0
-
-        risk_reward = tp_ratios[-1] if 'tp_ratios' in locals() and tp_ratios else TP_RATIOS[-1]
-
-        # محاسبه لیکویید قیمت برای فیوچر
+        risk = abs(entry - stop)
+        rr = (abs(targets[-1] - entry) / risk) if risk > 0 else 0
+        expected_profit = abs(targets[-1] - entry) / entry * 100 if entry > 0 else 0
         leverage = FUTURES_LEVERAGE_SHITCOIN if is_shitcoin else FUTURES_LEVERAGE_MAIN
 
-        return round(entry, 8), round(stop_loss, 8), take_profits, risk_reward, expected_profit, leverage
+        if detail == "pullback":
+            bias = "پولبک"
+        elif detail == "candle":
+            bias = "کندل 1H هم‌جهت (ورود فوری)"
+        elif detail == "structure":
+            bias = "ساختار 1H هم‌جهت (ورود فوری)"
+        else:
+            bias = note
+
+        entry_info = {
+            "entry_type": label,
+            "detail": detail,
+            "bias_1h": bias,
+            "poc": poc["poc"] if poc else None,
+            "vah": poc["vah"] if poc else None,
+            "val": poc["val"] if poc else None,
+            "poc_zone": poc["zone"] if poc else None,
+            "key_level": key_level,
+            "key_level_kind": levels.get("detail") if levels else None,
+            "atr": atr,
+            "await_pullback": detail == "pullback",
+            "discount_pct": (current_price - entry) / current_price * 100 if direction == "LONG" else 0,
+            "premium_pct": (entry - current_price) / current_price * 100 if direction == "SHORT" else 0,
+            "note": note,
+        }
+
+        return round(entry, 8), round(stop, 8), targets, rr, expected_profit, leverage, entry_info
+
+
 
     def should_send_signal(self, symbol):
         """بررسی cooldown - جلوگیری از ارسال سیگنال تکراری"""
@@ -1549,11 +2530,16 @@ class SignalEngine:
         # محاسبه ریسک واقعی با اهرم
         risk_with_leverage = sl_pct * leverage
         
-        # سایز پوزیشن بر اساس 2% رول
-        # Risk = 2% of account / stop loss %
-        position_size_1000 = (1000 * 0.02) / (sl_pct / 100) if sl_pct > 0 else 0
-        position_size_500 = (500 * 0.02) / (sl_pct / 100) if sl_pct > 0 else 0
-        position_size_100 = (100 * 0.02) / (sl_pct / 100) if sl_pct > 0 else 0
+        # سایز پوزیشن بر اساس 2% رول (با سقف اهرم - پوزیشن از موجودی بیشتر نشه)
+        risk_capital_pct = 2.0
+        raw_1000 = (1000 * risk_capital_pct / 100) / (sl_pct / 100) if sl_pct > 0 else 0
+        raw_500 = (500 * risk_capital_pct / 100) / (sl_pct / 100) if sl_pct > 0 else 0
+        raw_100 = (100 * risk_capital_pct / 100) / (sl_pct / 100) if sl_pct > 0 else 0
+
+        # سقف: پوزیشن × اهرم نباید از موجودی بیشتر باشه
+        position_size_1000 = min(raw_1000, 1000 * leverage)
+        position_size_500 = min(raw_500, 500 * leverage)
+        position_size_100 = min(raw_100, 100 * leverage)
 
         # قیمت لیکویید تقریبی (با اهرم)
         if direction == "LONG":
@@ -1576,15 +2562,69 @@ class SignalEngine:
         msg += f"""
 
 📊 امتیاز: {score:.0f}/100
+🕐 **پایه تحلیل: کندل 1 ساعته**
 ⚡ اهرم توصیه شده: **{leverage}x** (بیشتر نزن!)
-💰 ورود: {fmt(entry)}
-🛑 استاپ لاس: {fmt(stop_loss)} ({sl_pct:.1f}%)
+💰 ورود: {fmt(entry)}"""
+
+        # نمایش نوع ورود و اطلاعات POC / 1H
+        ei = signal.get("entry_info", {})
+        mom = signal.get("momentum_1h", {})
+        if ei:
+            entry_type = ei.get("entry_type", "همین حالا")
+            poc = ei.get("poc")
+            vah = ei.get("vah")
+            val = ei.get("val")
+            discount = ei.get("discount_pct", 0)
+            premium = ei.get("premium_pct", 0)
+            atr = ei.get("atr", 0)
+            note = ei.get("note")
+
+            if entry_type == "پولبک":
+                msg += " ⏳ (منتظر پولبک)"
+            elif entry_type == "همین حالا":
+                msg += " ⚡ (ورود فوری)"
+            else:
+                msg += f" 📍({entry_type})"
+
+            if discount > 0.05:
+                msg += f"\n🔵 تخفیف: {discount:.2f}% زیر قیمت فعلی (ورود بهتر)"
+            elif premium > 0.05:
+                msg += f"\n🔴 پریمیوم: {premium:.2f}% بالای قیمت فعلی (ورود بهتر)"
+
+            if atr:
+                msg += f"\n📏 ATR 1H: {fmt(atr)} (نوسان کندل)"
+
+            if poc:
+                msg += f"\n🎯 POC: {fmt(poc)}"
+                if vah and val:
+                    msg += f" | Value Area: {fmt(val)} - {fmt(vah)}"
+                pos_zone = ei.get("poc_zone")
+                zone_fa = {
+                    "above_value": "بالای Value Area (پریمیوم)",
+                    "in_value_upper": "نیمه بالای Value Area",
+                    "in_value_lower": "نیمه پایین Value Area (تخفیف)",
+                    "below_value": "زیر Value Area (تخفیف شدید)",
+                }
+                if pos_zone:
+                    msg += f"\n📍 موقعیت قیمت: {zone_fa.get(pos_zone, pos_zone)}"
+
+            if note:
+                msg += f"\n📝 {note}"
+
+        if mom and mom.get("ok"):
+            msg += f"\n🧭 بایاس 1H: {mom['bias_score']:.0f}/100 ({HTF_BIAS_LABELS.get(mom['bias'], mom['bias'])})"
+
+        msg += f"""
+🛑 استاپ لاس: {fmt(stop_loss)} ({sl_pct:.2f}%)
 💀 قیمت لیکویید: {fmt(liq_price)}
 📉 ریسک با اهرم: {risk_with_leverage:.0f}%"""
 
         for i, tp in enumerate(take_profits, 1):
             tp_pct = abs(tp - entry) / entry * 100
-            msg += f"\n🎯 هدف {i}: {fmt(tp)} (+{tp_pct:.1f}%)"
+            if i == 1:
+                msg += f"\n🎯 هدف {i}: {fmt(tp)} (+{tp_pct:.2f}%) ⚡نزدیک!"
+            else:
+                msg += f"\n🎯 هدف {i}: {fmt(tp)} (+{tp_pct:.2f}%)"
 
         msg += f"""
 
@@ -1739,6 +2779,22 @@ class SignalEngine:
             struct = ctx.get('structure', {})
             if struct.get('structure') != 'unknown':
                 msg += f"   📐 Structure: {struct.get('structure')}\n"
+            
+            # RSI
+            rsi_data = ctx.get('rsi', {})
+            if rsi_data.get('rsi'):
+                msg += f"   📉 RSI: {rsi_data.get('rsi'):.0f} ({rsi_data.get('signal', '')})\n"
+            
+            # Volume Profile
+            vp = ctx.get('volume_profile', {})
+            if vp.get('poc'):
+                msg += f"   📊 POC: {vp.get('poc'):.4f} ({vp.get('current_vs_poc', '')})\n"
+            
+            # Volatility
+            vol = ctx.get('volatility', {})
+            if vol.get('volatility') != 'unknown':
+                squeeze_alert = " 🔥SQUEEZE!" if vol.get('squeeze') else ""
+                msg += f"   ⚡ Volatility: {vol.get('volatility')} (ATR: {vol.get('atr_pct', 0):.1f}%){squeeze_alert}\n"
 
         # Funding Rate + Open Interest
         fnd = signal.get('funding_oi', {})
@@ -1749,9 +2805,25 @@ class SignalEngine:
             if fnd.get('open_interest'):
                 msg += f"   Open Interest: {fnd.get('open_interest'):,.0f}\n"
             
+            # OI Change
+            oi_hist = fnd.get('oi_history', {})
+            if oi_hist:
+                msg += f"   OI Change: {oi_hist.get('change_pct', 0):+.1f}% ({oi_hist.get('trend', '')})\n"
+            
+            # Funding Trend
             hist = fnd.get('funding_history', {})
             if hist and hist.get('rates'):
                 msg += f"   Funding Trend: {hist.get('trend')}\n"
+            
+            # Top Trader L/S
+            top_ls = fnd.get('top_trader_ls', {})
+            if top_ls:
+                msg += f"   🐋 Top Traders: {top_ls.get('long_short_ratio', 0):.2f} L/S ({top_ls.get('long_pct', 0):.0f}%L)\n"
+            
+            # Global L/S
+            gl_ls = fnd.get('global_ls', {})
+            if gl_ls:
+                msg += f"   👥 Retail: {gl_ls.get('long_short_ratio', 0):.2f} L/S\n"
 
         # Pre-Movement Detection
         pm = signal.get('pre_movement', {})

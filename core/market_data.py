@@ -22,7 +22,10 @@ logger = logging.getLogger(__name__)
 # KuCoin API base (بدون محدودیت جغرافیایی، بدون Cloudflare)
 KUCOIN_BASE = "https://api.kucoin.com"
 
-# Binance API fallback list
+# Binance Futures API (داده واقعی takerBuyVolume + فاندینگ + OI)
+BINANCE_FAPI_BASE = "https://fapi.binance.com"
+
+# Binance Spot API fallback list
 API_BASES = [
     "https://data-api.binance.vision",
     "https://api.binance.com",
@@ -304,6 +307,176 @@ class MarketData:
 
         # === تلاش 3: Bybit ===
         return self._get_bybit_klines(symbol, interval, limit)
+
+    def get_futures_klines(self, symbol, interval="1h", limit=200):
+        """
+        دریافت کندل‌های Futures از Binance Futures API
+        مزیت: takerBuyVolume واقعی (نه تخمینی) + داده حجم دقیق‌تر
+        """
+        try:
+            url = f"{BINANCE_FAPI_BASE}/fapi/v1/klines"
+            resp = self.session.get(url, params={
+                "symbol": symbol, "interval": interval, "limit": limit
+            }, timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                candles = []
+                for k in data:
+                    candles.append({
+                        "time": k[0],
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5]),          # base volume
+                        "closeTime": k[6],
+                        "quoteVolume": float(k[7]),      # quote volume
+                        "trades": int(k[8]),
+                        "takerBuyVolume": float(k[9]),   # REAL taker buy volume
+                        "takerBuyQuoteVolume": float(k[10]),
+                    })
+                if candles:
+                    self._data_source = "binance_futures"
+                    return candles
+        except Exception as e:
+            logger.debug(f"Binance Futures klines خطا {symbol}: {e}")
+        return []
+
+    def get_candles_enhanced(self, symbol, interval="1h", limit=200):
+        """
+        دریافت کندل‌ها با اولویت Binance Futures (داده واقعی)
+        fallback: KuCoin → Binance Spot → Bybit
+        
+        این متد takerBuyVolume واقعی برمی‌گردونه که برای Order Flow حیاتی‌ست
+        """
+        # 1. Binance Futures (best data quality)
+        candles = self.get_futures_klines(symbol, interval, limit)
+        if candles and len(candles) >= 20:
+            return candles
+        
+        # 2. KuCoin
+        kc_interval = KUCOIN_INTERVAL_MAP.get(interval, "1hour")
+        kc_symbol = symbol.replace("USDT", "-USDT")
+        try:
+            data = self._kucoin_get("/api/v1/market/candles", {
+                "symbol": kc_symbol, "type": kc_interval, "limit": str(limit)
+            })
+            if data:
+                candles = self._parse_kucoin_candles(data)
+                if candles:
+                    self._data_source = "kucoin"
+                    return candles
+        except Exception as e:
+            logger.debug(f"KuCoin klines خطا {symbol}: {e}")
+        
+        # 3. Binance Spot
+        try:
+            base = self._get_base()
+            url = f"{base}/api/v3/klines"
+            resp = self.session.get(url, params={
+                "symbol": symbol, "interval": interval, "limit": limit
+            }, timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                candles = []
+                for k in data:
+                    candles.append({
+                        "time": k[0],
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5]),
+                        "closeTime": k[6],
+                        "quoteVolume": float(k[7]),
+                        "trades": int(k[8]),
+                        "takerBuyVolume": float(k[9]),
+                        "takerBuyQuoteVolume": float(k[10]),
+                    })
+                if candles:
+                    self._data_source = "binance"
+                    return candles
+        except Exception as e:
+            logger.debug(f"Binance klines خطا {symbol}: {e}")
+        
+        # 4. Bybit
+        return self._get_bybit_klines(symbol, interval, limit)
+
+    def _parse_kucoin_candles(self, data):
+        """پارز کندل‌های KuCoin با تخمین takerBuyVolume"""
+        candles = []
+        for k in reversed(data):
+            o = float(k[1])
+            c = float(k[2])
+            h = float(k[3])
+            l = float(k[4])
+            v = float(k[5])
+            qv = float(k[6]) if len(k) > 6 else v * c
+
+            if v > 0:
+                if c >= o:
+                    body_pct = (c - o) / (h - l) if (h - l) > 0 else 0.5
+                    taker_buy_ratio = 0.55 + body_pct * 0.25
+                else:
+                    body_pct = (o - c) / (h - l) if (h - l) > 0 else 0.5
+                    taker_buy_ratio = 0.45 - body_pct * 0.25
+                taker_buy_vol = v * taker_buy_ratio
+            else:
+                taker_buy_vol = v * 0.5
+
+            candles.append({
+                "time": int(k[0]) * 1000,
+                "open": o, "high": h, "low": l, "close": c,
+                "volume": v, "closeTime": int(k[0]) * 1000 + 3600000,
+                "quoteVolume": qv, "trades": 0,
+                "takerBuyVolume": taker_buy_vol,
+                "takerBuyQuoteVolume": taker_buy_vol * c,
+            })
+        return candles
+
+    def get_futures_long_short_ratio(self, symbol, period="1h", limit=1):
+        """
+        دریافت نسبت Long/Short از Binance Futures
+        نشان میده تریدرها چقدر long vs short هستن
+        """
+        try:
+            url = f"{BINANCE_FAPI_BASE}/futures/data/globalLongShortAccountRatio"
+            resp = self.session.get(url, params={
+                "symbol": symbol, "period": period, "limit": limit
+            }, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data:
+                    return {
+                        "long_short_ratio": float(data[0].get("longShortRatio", 1)),
+                        "long_account": float(data[0].get("longAccount", 0)),
+                        "short_account": float(data[0].get("shortAccount", 0)),
+                    }
+        except Exception as e:
+            logger.debug(f"Long/Short ratio خطا {symbol}: {e}")
+        return None
+
+    def get_top_trader_long_short_ratio(self, symbol, period="1h", limit=1):
+        """
+        دریافت نسبت Long/Short از top traders (نهنگ‌ها)
+        این مهم‌تر از متوسط کاربراست - نشون میده نهنگ‌ها کجان
+        """
+        try:
+            url = f"{BINANCE_FAPI_BASE}/futures/data/topLongShortAccountRatio"
+            resp = self.session.get(url, params={
+                "symbol": symbol, "period": period, "limit": limit
+            }, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data:
+                    return {
+                        "long_short_ratio": float(data[0].get("longShortRatio", 1)),
+                        "long_account": float(data[0].get("longAccount", 0)),
+                        "short_account": float(data[0].get("shortAccount", 0)),
+                    }
+        except Exception as e:
+            logger.debug(f"Top trader L/S ratio خطا {symbol}: {e}")
+        return None
 
     def _get_bybit_klines(self, symbol, interval="1h", limit=200):
         """دریافت کندل‌ها از Bybit"""

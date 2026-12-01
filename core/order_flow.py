@@ -18,7 +18,6 @@ class OrderFlowAnalyzer:
         self.lookback = ORDER_FLOW_LOOKBACK
         self.delta_threshold = DELTA_THRESHOLD  # 1.3 (پایین آورده شد)
         self.large_vol_mult = LARGE_VOLUME_MULTIPLIER
-
     def analyze_candle_flow(self, candles):
         """
         تحلیل جریان سفارشات از روی کندل‌ها
@@ -116,6 +115,132 @@ class OrderFlowAnalyzer:
             "delta_trend": delta_trend,
             "score": score,
             "signals": signals,
+            "cvd_series": self._calculate_cvd_series(recent),
+            "cvd_divergence": self._detect_cvd_divergence(recent),
+        }
+
+    def _calculate_cvd_series(self, candles):
+        """
+        محاسبه Cumulative Volume Delta برای سری کندل‌ها
+        CVD = مجموع (takerBuyVolume - takerSellVolume) تجمعی
+        
+        CVD صعودی + قیمت صعودی = تایید ترند
+        CVD نزولی + قیمت صعودی = واگرایی (هشدار برگشت)
+        """
+        cvd = 0
+        cvd_series = []
+        for c in candles:
+            vol = c["volume"]
+            taker_buy = c.get("takerBuyVolume", vol * 0.5)
+            taker_sell = vol - taker_buy
+            cvd += (taker_buy - taker_sell)
+            cvd_series.append(cvd)
+        return cvd_series
+
+    def _detect_cvd_divergence(self, candles):
+        """
+        تشخیص واگرایی CVD با قیمت
+        
+        Bullish Divergence: قیمت lower low ولی CVD higher low (فروش خسته شده)
+        Bearish Divergence: قیمت higher high ولی CVD lower high (خرید خسته شده)
+        
+        Returns: {"divergence": bool, "type": str, "strength": int}
+        """
+        if len(candles) < 20:
+            return {"divergence": False, "type": "none", "strength": 0}
+
+        # Calculate CVD series
+        cvd_series = self._calculate_cvd_series(candles)
+        
+        # Find swing highs and lows in last 20 candles
+        recent_candles = candles[-20:]
+        recent_cvd = cvd_series[-20:]
+        
+        # Find price swings
+        price_highs = []
+        price_lows = []
+        cvd_at_highs = []
+        cvd_at_lows = []
+        
+        for i in range(2, len(recent_candles) - 2):
+            # Swing high
+            if (recent_candles[i]["high"] > recent_candles[i-1]["high"] and 
+                recent_candles[i]["high"] > recent_candles[i-2]["high"] and
+                recent_candles[i]["high"] > recent_candles[i+1]["high"] and
+                recent_candles[i]["high"] > recent_candles[i+2]["high"]):
+                price_highs.append(recent_candles[i]["high"])
+                cvd_at_highs.append(recent_cvd[i])
+            
+            # Swing low
+            if (recent_candles[i]["low"] < recent_candles[i-1]["low"] and
+                recent_candles[i]["low"] < recent_candles[i-2]["low"] and
+                recent_candles[i]["low"] < recent_candles[i+1]["low"] and
+                recent_candles[i]["low"] < recent_candles[i+2]["low"]):
+                price_lows.append(recent_candles[i]["low"])
+                cvd_at_lows.append(recent_cvd[i])
+        
+        divergence_type = "none"
+        strength = 0
+        
+        # Bearish divergence: higher high in price, lower high in CVD
+        if len(price_highs) >= 2 and len(cvd_at_highs) >= 2:
+            if price_highs[-1] > price_highs[-2] and cvd_at_highs[-1] < cvd_at_highs[-2]:
+                divergence_type = "bearish"
+                strength = min(int(abs(cvd_at_highs[-2] - cvd_at_highs[-1]) / max(abs(cvd_at_highs[-2]), 1) * 100), 100)
+        
+        # Bullish divergence: lower low in price, higher low in CVD
+        if len(price_lows) >= 2 and len(cvd_at_lows) >= 2:
+            if price_lows[-1] < price_lows[-2] and cvd_at_lows[-1] > cvd_at_lows[-2]:
+                if divergence_type == "none":  # Don't override bearish
+                    divergence_type = "bullish"
+                    strength = min(int(abs(cvd_at_lows[-1] - cvd_at_lows[-2]) / max(abs(cvd_at_lows[-2]), 1) * 100), 100)
+        
+        return {
+            "divergence": divergence_type != "none",
+            "type": divergence_type,
+            "strength": strength,
+            "cvd_current": cvd_series[-1] if cvd_series else 0,
+        }
+
+    def calculate_volume_weighted_delta(self, candles):
+        """
+        محاسبه Volume-Weighted Delta
+        delta وزن‌دار با حجم - نشان میده فشار خرید/فروش چقدر قوی بوده
+        
+        VWD > 0: خریداران حجمی قوی‌تر بودن
+        VWD < 0: فروشندگان حجمی قوی‌تر بودن
+        """
+        if not candles or len(candles) < 5:
+            return {"vwd": 0, "direction": "neutral", "strength": 0}
+        
+        total_vol = sum(c["volume"] for c in candles)
+        if total_vol == 0:
+            return {"vwd": 0, "direction": "neutral", "strength": 0}
+        
+        weighted_delta = 0
+        for c in candles:
+            vol = c["volume"]
+            taker_buy = c.get("takerBuyVolume", vol * 0.5)
+            taker_sell = vol - taker_buy
+            # Weight by volume relative to total
+            weight = vol / total_vol
+            weighted_delta += (taker_buy - taker_sell) * weight
+        
+        # Normalize
+        vwd_pct = weighted_delta / total_vol if total_vol > 0 else 0
+        
+        if vwd_pct > 0.15:
+            direction = "bullish"
+        elif vwd_pct < -0.15:
+            direction = "bearish"
+        else:
+            direction = "neutral"
+        
+        return {
+            "vwd": weighted_delta,
+            "vwd_pct": vwd_pct,
+            "direction": direction,
+            "strength": min(int(abs(vwd_pct) * 200), 100),
         }
 
     def analyze_trade_flow(self, trades):
