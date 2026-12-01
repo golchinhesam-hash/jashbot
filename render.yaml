@@ -7,7 +7,9 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python main.py
+    # نکته: main.py فقط پروسه پس‌زمینه است و پورت باز نمی‌کنه.
+    # Render برای Web Service پورت لازم داره، پس wsgi.py (Flask + bot thread) اجرا می‌شه.
+    startCommand: gunicorn wsgi:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION

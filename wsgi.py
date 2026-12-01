@@ -23,6 +23,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# نسخه اپ - برای تشخیص اینکه Render کد جدید رو دیپلوی کرده یا نه
+APP_VERSION = "1h-master-2026.12.01"
+
 # ===================== Flask Web Server (Health Check) =====================
 app = Flask(__name__)
 
@@ -34,11 +37,13 @@ _signal_count = 0
 
 @app.route("/")
 def health():
-    """Health check برای Render"""
+    """Health check برای Render - شامل نسخه برای تشخیص دیپلوی استیل"""
     uptime = int(time.time() - _start_time)
     return jsonify({
         "status": "ok",
         "mode": "AUTONOMOUS",
+        "version": APP_VERSION,
+        "engine": "1H_MASTER",
         "uptime_seconds": uptime,
         "uptime_human": f"{uptime // 3600}h {(uptime % 3600) // 60}m",
         "scans": _scan_count,
