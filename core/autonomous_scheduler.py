@@ -61,6 +61,13 @@ class AutonomousScheduler:
         # Thread pool for concurrent scanning
         self.max_workers = 8  # Concurrent API calls
 
+        # رهگیری واقعی سیگنال‌ها (وین ریت بر اساس TP1/استاپ واقعی)
+        try:
+            from core.signal_tracker import SignalTracker
+            self.tracker = SignalTracker()
+        except Exception:
+            self.tracker = None
+
     def start(self):
         """شروع سیستم خودکار - بدون نیاز به هیچ دستوری"""
         if self.running:
@@ -125,6 +132,13 @@ class AutonomousScheduler:
 
         while self.running:
             try:
+                # اول سیگنال‌های باز رو با قیمت واقعی آپدیت کن
+                if self.tracker:
+                    try:
+                        self.tracker.update(self.market)
+                    except Exception as _ue:
+                        logger.debug(f"tracker.update ناموفق: {_ue}")
+
                 self._do_single_scan()
                 self.consecutive_errors = 0
                 self.backoff_seconds = 60  # Reset backoff on success
@@ -311,6 +325,11 @@ class AutonomousScheduler:
                         self.telegram_sender(msg)
                         self.signal_count += 1
                         self.last_signal_time = time.time()
+                        # ثبت برای محاسبه وین ریت واقعی
+                        try:
+                            self.tracker.record(signal)
+                        except Exception as _te:
+                            logger.debug(f"tracker.record ناموفق: {_te}")
                         self.signal_history_log.append({
                             "symbol": signal.get("symbol"),
                             "direction": signal.get("direction"),

@@ -8,3 +8,5 @@ bot.log
 uptimerobot_setup.js
 ur-*.png
 *.png
+signals_log.json
+signals_log.json.tmp

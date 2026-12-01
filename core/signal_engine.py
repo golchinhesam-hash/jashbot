@@ -37,6 +37,9 @@ from config import (
     TP_DEFAULT_RATIOS,
     TP_BARS_1H,
     MAX_1H_CHASE_BODY_PCT,
+    MAX_1H_AGAINST_BODY_PCT,
+    FLAT_1H_BODY_PCT,
+    ALLOW_1H_PULLBACK,
 )
 from core.order_flow import OrderFlowAnalyzer
 from core.liquidity import LiquidityScanner
@@ -641,24 +644,66 @@ def check_1h_direction_consistency(candles_1h, direction, mom=None):
 
     clv = mom.get("clv", 0.5)
 
+    # وسط Value Area 1H - مرز بین «پولبک سالم» و «برگشت روند»
+    va_mid = None
+    poc = analyze_1h_poc(candles_1h)
+    if poc:
+        va_mid = (poc["val"] + poc["vah"]) / 2.0
+
+    def _pullback_ok(price):
+        """آیا قیمت هنوز در نیمه درست Value Area است؟ (پولبک، نه برگشت)"""
+        if not ALLOW_1H_PULLBACK:
+            return False
+        if va_mid is None or va_mid <= 0:
+            return False
+        if direction == "LONG":
+            return price >= va_mid
+        return price <= va_mid
+
+    def _body_pct(c):
+        return abs(c["close"] - c["open"]) / c["open"] * 100 if c["open"] > 0 else 0
+
     if direction == "LONG":
-        # کندل جاری باید در جهت سیگنال باشه (یا رنگ یا موقعیت قیمت در رنج)
+        # کندل جاری: جهت از بدنه (open→close) گرفته می‌شه، نه از فتیله/CLV
+        live_against = (live["open"] - live["close"]) / live["open"] * 100 if live["open"] > 0 else 0
         if not live_green:
-            if clv >= 0.50:
-                res["score_adj"] -= 3.0
+            if _pullback_ok(live["close"]):
+                # پولبک داخل محدوده - ورود روی پولبک دقیقاً همون چیزیه که می‌خوایم
+                res["score_adj"] -= 2.0
                 res["reasons"].append(
-                    f"⚠️ کندل 1H جاری هنوز سبز نشده ولی قیمت در {clv*100:.0f}% بالای رنج است"
+                    f"✅ پولبک 1H: کندل جاری نزولی است ولی قیمت بالای وسط Value Area "
+                    f"({live['close']:.6g} ≥ {va_mid:.6g}) - ورود روی پولبک"
+                )
+            elif clv >= 0.60:
+                res["score_adj"] -= 4.0
+                res["reasons"].append(
+                    f"⚠️ کندل 1H قرمز ولی قیمت در {clv*100:.0f}% بالای رنج - فشار خرید هست"
                 )
             else:
                 res["block"] = "1h_live_red"
-                res["reasons"].append("🚫 سیگنال LONG رد شد: کندل 1 ساعته جاری نزولی (قرمز) است")
+                res["reasons"].append(
+                    f"🚫 سیگنال LONG رد شد: کندل 1H جاری نزولی است و قیمت زیر وسط Value Area "
+                    f"({live['close']:.6g} < {va_mid:.6g} - برگشت روند، نه پولبک)"
+                    if va_mid else
+                    f"🚫 سیگنال LONG رد شد: کندل 1H جاری نزولی است (بدنه {live_against:.2f}%-)"
+                )
                 return res
 
-        # کندل بسته‌شده باید صعودی باشه (در کندل نابالغ سخت‌گیر نباش)
-        if not prev_green and not (early and clv >= 0.55):
-            res["block"] = "1h_prev_red"
-            res["reasons"].append("🚫 سیگنال LONG رد شد: کندل 1 ساعته بسته‌شده نزولی (قرمز) است")
-            return res
+        # کندل بسته‌شده باید صعودی باشه (بدنه بدون جهت = خنثی، رد نمی‌شه)
+        prev_body_pct = _body_pct(prev)
+        if not prev_green and prev_body_pct >= FLAT_1H_BODY_PCT and not (early and clv >= 0.55):
+            # اگر دو کندل آخر اصلاح بوده ولی هنوز بالای VA هستیم → پولبک عمیق‌تر، مجاز با جریمه
+            if _pullback_ok(live["close"]) and mom["bias"] == "bullish":
+                res["score_adj"] -= 6.0
+                res["reasons"].append(
+                    f"⚠️ دو کندل آخر 1H اصلاح بوده ولی قیمت بالای وسط Value Area - پولبک عمیق"
+                )
+            else:
+                res["block"] = "1h_prev_red"
+                res["reasons"].append(
+                    f"🚫 سیگنال LONG رد شد: کندل 1 ساعتە بسته‌شده نزولی است (بدنه {prev_body_pct:.2f}%-)"
+                )
+                return res
 
         if mom["bias"] != "bullish":
             res["block"] = "1h_bias"
@@ -677,21 +722,42 @@ def check_1h_direction_consistency(candles_1h, direction, mom=None):
         res["score_adj"] = (mom["bias_score"] - 50) * 0.4
 
     elif direction == "SHORT":
-        if not (live["close"] < live["open"]):
-            if clv <= 0.50:
-                res["score_adj"] -= 3.0
+        live_against = (live["close"] - live["open"]) / live["open"] * 100 if live["open"] > 0 else 0
+        if live_green:
+            if _pullback_ok(live["close"]):
+                res["score_adj"] -= 2.0
                 res["reasons"].append(
-                    f"⚠️ کندل 1H جاری هنوز قرمز نشده ولی قیمت در {clv*100:.0f}% پایین رنج است"
+                    f"✅ پولبک 1H: کندل جاری صعودی است ولی قیمت زیر وسط Value Area "
+                    f"({live['close']:.6g} ≤ {va_mid:.6g}) - ورود روی پولبک"
+                )
+            elif clv <= 0.40:
+                res["score_adj"] -= 4.0
+                res["reasons"].append(
+                    f"⚠️ کندل 1H سبز ولی قیمت در {clv*100:.0f}% پایین رنج - فشار فروش هست"
                 )
             else:
                 res["block"] = "1h_live_green"
-                res["reasons"].append("🚫 سیگنال SHORT رد شد: کندل 1 ساعته جاری صعودی (سبز) است")
+                res["reasons"].append(
+                    f"🚫 سیگنال SHORT رد شد: کندل 1H جاری صعودی است و قیمت بالای وسط Value Area "
+                    f"({live['close']:.6g} > {va_mid:.6g} - برگشت روند، نه پولبک)"
+                    if va_mid else
+                    f"🚫 سیگنال SHORT رد شد: کندل 1H جاری صعودی است (بدنه {live_against:.2f}%+)"
+                )
                 return res
 
-        if prev_green and not (early and clv <= 0.45):
-            res["block"] = "1h_prev_green"
-            res["reasons"].append("🚫 سیگنال SHORT رد شد: کندل 1 ساعته بسته‌شده صعودی (سبز) است")
-            return res
+        prev_body_pct = _body_pct(prev)
+        if prev_green and prev_body_pct >= FLAT_1H_BODY_PCT and not (early and clv <= 0.45):
+            if _pullback_ok(live["close"]) and mom["bias"] == "bearish":
+                res["score_adj"] -= 6.0
+                res["reasons"].append(
+                    f"⚠️ دو کندل آخر 1H اصلاح صعودی بوده ولی قیمت زیر وسط Value Area - پولبک عمیق"
+                )
+            else:
+                res["block"] = "1h_prev_green"
+                res["reasons"].append(
+                    f"🚫 سیگنال SHORT رد شد: کندل 1 ساعته بسته‌شده صعودی است (بدنه {prev_body_pct:.2f}%+)"
+                )
+                return res
 
         if mom["bias"] != "bearish":
             res["block"] = "1h_bias"
@@ -1143,6 +1209,12 @@ def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_leve
         if not current_valid or (structure_sl is None) or (price - structure_sl) < min_stop_dist:
             if pullback_level and (price - pullback_level) / price * 100 >= 0.4:
                 entry = pullback_level
+                # مهار عمق پولبک: ورود نباید اون‌قدر پایین باشه که TP1 فضای سود نداشته باشه
+                # حداقل 1.8 ATR فضا برای TP1 لازمه
+                max_pull = price - atr * 1.6
+                if entry < max_pull:
+                    entry = max_pull
+                    pullback_kind = (pullback_kind or "سطح") + " (مهار شده)"
                 label = "پولبک" if pullback_kind in ("POC", "FVG", "OB") else "پولبک"
                 note = f"منتظر پولبک به {pullback_kind} - ورود روی سطح"
                 stop = entry - max(atr * 1.0, entry * 0.006, (entry - (structure_sl or entry - atr)) )
@@ -1165,14 +1237,20 @@ def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_leve
 
         targets = []
         if TAKE_PROFIT_MODE_STRUCTURE:
+            # TP1 باید حتماً آن‌قدر فضا داشته باشه که سود معنی‌دار بده
+            tp1_min_gap = max(min_tp_dist, atr * 1.2)
             for r in resistances:
-                if r > entry + min_tp_dist:
+                if r > entry + tp1_min_gap:
                     # TP1 نباید بیش از ~2.5 ATR از entry فاصله بگیره (سریع در سود باش)
                     if not targets and (r - entry) > atr * 2.5:
                         continue
                     targets.append(r)
                 if len(targets) >= 3:
                     break
+
+        # اگر TP1 ساختاری خیلی نزدیک بود، از نسبت‌های پیش‌فرض استفاده کن
+        if not targets or (targets[0] - entry) < max(min_tp_dist, atr * 1.2):
+            targets = [entry * (1 + r / 100) for r in TP_DEFAULT_RATIOS]
 
         # اگر کمتر از 3 سطح ساختاری بود، بقیه رو با درصدهای سود پر کن
         _fallback = [entry * (1 + r / 100) for r in TP_DEFAULT_RATIOS]
@@ -1237,6 +1315,11 @@ def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_leve
         if not current_valid or (structure_sl is None) or (structure_sl - price) < min_stop_dist:
             if pullback_level and (pullback_level - price) / price * 100 >= 0.4:
                 entry = pullback_level
+                # مهار عمق پولبک (قرینه LONG): ورود نباید آن‌قدر بالا باشه که TP1 جا نداشته باشه
+                min_pull = price + atr * 1.6
+                if entry > min_pull:
+                    entry = min_pull
+                    pullback_kind = (pullback_kind or "سطح") + " (مهار شده)"
                 label = "پولبک"
                 note = f"منتظر پولبک به {pullback_kind} - ورود روی سطح"
                 stop = entry + max(atr * 1.0, entry * 0.006)
@@ -1259,13 +1342,17 @@ def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_leve
 
         targets = []
         if TAKE_PROFIT_MODE_STRUCTURE:
+            tp1_min_gap = max(min_tp_dist, atr * 1.2)
             for s in supports:
-                if s < entry - min_tp_dist:
+                if s < entry - tp1_min_gap:
                     if not targets and (entry - s) > atr * 2.5:
                         continue
                     targets.append(s)
                 if len(targets) >= 3:
                     break
+
+        if not targets or (entry - targets[0]) < max(min_tp_dist, atr * 1.2):
+            targets = [entry * (1 - r / 100) for r in TP_DEFAULT_RATIOS]
 
         _fallback = [entry * (1 - r / 100) for r in TP_DEFAULT_RATIOS]
         for fb in _fallback:
@@ -1321,9 +1408,9 @@ def _path_obstacles(candles_1h, direction, entry, tp1, atr, lookback=40):
     آیا بین entry و TP1 یک سقف/کف مخالف 1H قرار داره که راه رو سد کنه؟
 
     منطق: فقط سطوحی مانع حساب می‌شن که
-      - از entry تا TP1 در مسیر باشن
-      - واقعاً تازه و دست‌نخورده باشن (سقف/کف swing قابل توجه)
-      - فاصله‌شون از TP1 کمتر از نویز ATR نباشه
+      - اکیداً بین entry و TP1 باشن (نه بیرون از بازه)
+      - swing محلی باشن و فضای واقعی از entry داشته باشن (> 1 ATR)
+      - از خود TP1 هم حداقل نیم ATR پایین‌تر باشن (وگرنه مانع حساب نمی‌شه)
     """
     if not candles_1h or tp1 <= 0 or entry <= 0 or atr <= 0:
         return []
@@ -1333,23 +1420,25 @@ def _path_obstacles(candles_1h, direction, entry, tp1, atr, lookback=40):
             return []
 
         if direction == "LONG":
-            lo, hi = entry, tp1
+            if tp1 <= entry:
+                return []
             head = [c["high"] for c in recent]
             obs = []
             for i in range(1, len(head) - 1):
                 # سقف swing محلی: بالاتر از همسایه‌ها
                 if head[i] > head[i - 1] and head[i] >= head[i + 1]:
-                    if lo + atr * 0.8 < head[i] < hi - atr * 0.5:
+                    if entry + atr * 1.0 < head[i] < tp1 - atr * 0.5:
                         obs.append(head[i])
             # فقط نزدیک‌ترین مانع واقعی برمی‌گرده
             return [min(obs)] if obs else []
         else:
-            lo, hi = tp1, entry
+            if tp1 >= entry:
+                return []
             lows = [c["low"] for c in recent]
             obs = []
             for i in range(1, len(lows) - 1):
                 if lows[i] < lows[i - 1] and lows[i] <= lows[i + 1]:
-                    if lo + atr * 0.5 < lows[i] < hi - atr * 0.8:
+                    if tp1 + atr * 0.5 < lows[i] < entry - atr * 1.0:
                         obs.append(lows[i])
             return [max(obs)] if obs else []
     except Exception:
@@ -2221,23 +2310,48 @@ class SignalEngine:
             }
 
         # --- تایید نهایی: مسیر entry تا TP1 نباید مانع ساختاری داشته باشه ---
+        # اگر مانع هست، TP1 رو می‌کشیم قبل از مانع (به جای رد کل سیگنال)
         obstacles = _path_obstacles(candles_1h, direction, entry, take_profits[0], atr_1h)
         if obstacles:
-            reasons.append(f"🚫 مانع ساختاری در مسیر TP1: {obstacles[0]:.6f} - سیگنال رد شد")
-            return {
-                "symbol": symbol,
-                "base": base or symbol,
-                "direction": "NEUTRAL",
-                "score": total_score,
-                "reasons": reasons,
-                "is_shitcoin": is_shitcoin,
-                "analysis": {"scores": scores, "reject": "obstacle"},
-            }
+            obs_price = obstacles[0]
+            # TP1 جدید: کمی قبل از مانع
+            buffer = atr_1h * 0.25
+            if direction == "LONG":
+                new_tp1 = obs_price - buffer
+                new_dist_pct = (new_tp1 - entry) / entry * 100
+            else:
+                new_tp1 = obs_price + buffer
+                new_dist_pct = (entry - new_tp1) / entry * 100
+
+            # اگر مانع آن‌قدر نزدیک است که TP1 قبل از آن سودی نمی‌دهد،
+            # کل ساختار رد می‌شود (نه اینکه با TP دورقمی وارد یه سد بشیم)
+            if new_dist_pct >= max(0.9, atr_pct_1h * 0.45):
+                take_profits[0] = new_tp1
+                take_profits = sorted(take_profits, reverse=(direction == "SHORT"))
+                reasons.append(
+                    f"🎯 TP1 قبل از مانع ساختاری {obs_price:.6g} تنظیم شد "
+                    f"(سود {new_dist_pct:.2f}%)"
+                )
+            else:
+                reasons.append(
+                    f"🚫 مانع ساختاری خیلی نزدیک است ({obs_price:.6g}) - TP1 معنی‌دار ممکن نیست"
+                )
+                return {
+                    "symbol": symbol,
+                    "base": base or symbol,
+                    "direction": "NEUTRAL",
+                    "score": total_score,
+                    "reasons": reasons,
+                    "is_shitcoin": is_shitcoin,
+                    "analysis": {"scores": scores, "reject": "obstacle"},
+                }
 
         # معیارهای متفاوت برای فیوچر vs spot، و شت‌کوین vs اصلی
+        # توجه: چون ورود روی پولبک و TP1 نزدیک گذاشته می‌شه، آستانه سود هم
+        # باید با ATR 1H هماهنگ باشه نه یه عدد ثابت بزرگ
         if SIGNAL_TYPE == "futures":
             min_rr = 1.0
-            min_profit = 3.0 if not is_shitcoin else 4.0
+            min_profit = max(0.9, atr_pct_1h * 1.1) if not is_shitcoin else max(1.3, atr_pct_1h * 1.4)
         else:
             min_rr = 1.2 if is_shitcoin else MIN_RISK_REWARD
             min_profit = MIN_TARGET_PROFIT_SHITCOIN if is_shitcoin else MIN_TARGET_PROFIT
@@ -2448,7 +2562,8 @@ class SignalEngine:
 
         risk = abs(entry - stop)
         rr = (abs(targets[-1] - entry) / risk) if risk > 0 else 0
-        expected_profit = abs(targets[-1] - entry) / entry * 100 if entry > 0 else 0
+        # سود مورد انتظار = فاصله TP1 از ورود (هدف واقعی و قابل دستیابی)
+        expected_profit = abs(targets[0] - entry) / entry * 100 if entry > 0 else 0
         leverage = FUTURES_LEVERAGE_SHITCOIN if is_shitcoin else FUTURES_LEVERAGE_MAIN
 
         if detail == "pullback":
@@ -2622,7 +2737,7 @@ class SignalEngine:
         for i, tp in enumerate(take_profits, 1):
             tp_pct = abs(tp - entry) / entry * 100
             if i == 1:
-                msg += f"\n🎯 هدف {i}: {fmt(tp)} (+{tp_pct:.2f}%) ⚡نزدیک!"
+                msg += f"\n🎯 هدف {i} (TP1 - بستن 50%): {fmt(tp)} (+{tp_pct:.2f}%)"
             else:
                 msg += f"\n🎯 هدف {i}: {fmt(tp)} (+{tp_pct:.2f}%)"
 
@@ -2637,10 +2752,9 @@ class SignalEngine:
 💰 اگه سرمایه‌ت $500 → پوزیشن: ${position_size_500:.0f}
 💰 اگه سرمایه‌ت $100 → پوزیشن: ${position_size_100:.0f}
 
-📊 ICT Strategy (Michael Huddleston):
-🎯 وین ریت هدف: 95%+
-📈 حداقل سود: 70%+
-🌐 کریپتو 24/7 - سیگنال در هر ساعت فعال
+📊 استراتژی: 1H Order Flow + ICT (FVG/OB/POC)
+⚠️ این سیگنال توصیه مالی نیست - با مدیریت ریسک خودت وارد شو
+🌐 کریپتو 24/7 - اسکن خودکار بازار
 
 📋 دلایل سیگنال:
 """
