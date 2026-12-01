@@ -1089,8 +1089,8 @@ def _build_levels(candles_1h, direction, current, atr, max_sl_pct, bars_per_leve
     supports = sorted(_merge(supports, 0.0035), reverse=True)  # نزدیک‌ترین اول
     resistances = sorted(_merge(resistances, 0.0035))          # نزدیک‌ترین اول
 
-    min_stop_dist = max(price * 0.008, atr * 0.9)
-    min_tp_dist = max(price * 0.004, atr * 0.35)
+    min_stop_dist = max(price * 0.012, atr * 1.1)
+    min_tp_dist = max(price * 0.006, atr * 0.5)
 
     # ---------------------------------------------------------------
     if direction == "LONG":
