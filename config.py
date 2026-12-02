@@ -23,6 +23,11 @@ AUTHORIZED_CHAT_IDS = [7769330487, 8328717485]
 # کانال JASHUVA: @jashbotmb705
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1004299198991")
 
+# کلید فعال/غیرفعال انتشار خودکار.
+# روی Render این را در Environment Variables ست کن: PUBLISH_ENABLED=true
+# تا وقتی این تایید صریح نباشد، بات سیگنالی منتشر نمی‌کند (جلوگیری از اسپم).
+PUBLISH_ENABLED = os.environ.get("PUBLISH_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
 # ===================== تنظیمات بازار =====================
 # صرافی مورد استفاده (Binance API عمومی - نیاز به کلید ندارد برای داده عمومی)
 # data-api.binance.vision بدون محدودیت جغرافیایی (api.binance.com روی Render 451 می‌ده)

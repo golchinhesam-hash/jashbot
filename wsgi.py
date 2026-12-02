@@ -39,11 +39,16 @@ _signal_count = 0
 def health():
     """Health check برای Render - شامل نسخه برای تشخیص دیپلوی استیل"""
     uptime = int(time.time() - _start_time)
+    try:
+        from config import PUBLISH_ENABLED as _pub
+    except Exception:
+        _pub = None
     return jsonify({
         "status": "ok",
         "mode": "AUTONOMOUS",
         "version": APP_VERSION,
         "engine": "1H_MASTER",
+        "publish_enabled": _pub,
         "uptime_seconds": uptime,
         "uptime_human": f"{uptime // 3600}h {(uptime % 3600) // 60}m",
         "scans": _scan_count,
@@ -68,7 +73,7 @@ def run_autonomous_bot():
     try:
         from config import (
             TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID,
-            TELEGRAM_CHAT_ID, SCAN_INTERVAL
+            TELEGRAM_CHAT_ID, SCAN_INTERVAL, PUBLISH_ENABLED
         )
         from core.market_data import MarketData
         from core.signal_engine import SignalEngine
@@ -86,6 +91,12 @@ def run_autonomous_bot():
         # تابع ارسال پیام
         def send_message(msg):
             """ارسال به کانال و چت"""
+            # قفل ایمنی: تا PUBLISH_ENABLED=true ست نشود هیچ سیگنالی منتشر نمی‌شود
+            if not PUBLISH_ENABLED:
+                logger.warning("🔒 PUBLISH_ENABLED=false — سیگنال منتشر نشد (فقط لاگ)")
+                logger.info(f"[DRY-RUN] {msg[:300]}")
+                return
+
             # کانال
             if TELEGRAM_CHANNEL_ID:
                 try:
