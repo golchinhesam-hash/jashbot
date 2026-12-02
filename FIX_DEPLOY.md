@@ -1,30 +1,40 @@
-# رفع مشکل دیپلوی Render — قدم به قدم
+# رفع دیپلوی Render — ساده‌ترین مسیر
 
-## مشکل
-سرویس Render روی کامیت قدیمی `d9ba62b` گیر کرده (۳۳ کامیت عقب).
-`autoDeploy` کار نمی‌کند چون وب‌هوک GitHub قطع شده.
+## وضعیت الان
+- سرور Render روشنه ولی **کد قدیمی** (۳۳ کامیت عقب) اجرا می‌شه.
+- بات از کانال بیرون شده → اسپمی نیست. ✅
+- کد جدید روی GitHub آماده است و با `PUBLISH_ENABLED` قفل ایمنی داره.
 
 ---
 
-## راه ۱ (سریع‌ترین): از داشبورد
+# 🟢 راه ۱ — فقط همین ۴ کلیک
 
-1. برو به https://dashboard.render.com
-2. روی سرویس **`crypto-signal-bot-8i1q`** کلیک کن
-3. تب **Settings** → بخش **Build & Deploy**
-4. **Start Command** را عوض کن به این مقدار:
-   ```
-   gunicorn wsgi:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT
-   ```
-   سپس **Save Changes**
-5. همان صفحه → **GitHub Connected** → روی **Reconnect** بزن و ریپازیتوری `jashbot` را دوباره وصل کن
-6. برگرد به بالای صفحه → **Manual Deploy** → **Clear build cache & deploy**
-7. صبر کن ~۳ تا ۵ دقیقه
+### کلیک ۱
+این لینک رو باز کن:
+**https://dashboard.render.com/web/srv-crypto-signal-bot-8i1q**
 
-### چطوری بفهمم درست شد؟
-این آدرس را باز کن:
-https://crypto-signal-bot-8i1q.onrender.com/
+> اگه باز نشد: https://dashboard.render.com → روی سرویس `crypto-signal-bot-8i1q` کلیک کن
 
-باید این فیلدها را ببینی:
+### کلیک ۲ — Reconnect GitHub
+توی صفحه سرویس، بالای صفحه دنبال این بگرد:
+> ⚠️ **This service is connected to a repository that is no longer available** یا **GitHub** 
+> یا توی تب **Settings** → **Build & Deploy** → بخش **Source Code** → دکمه **Edit** / **Reconnect**
+
+روی **Reconnect** بزن → ریپازیتوری `golchinhesam-hash/jashbot` رو انتخاب کن → **Save**.
+
+### کلیک ۳ — Deploy
+بالای صفحه سرویس، دکمه آبی **Manual Deploy** رو بزن → گزینه **Clear build cache & deploy** رو انتخاب کن.
+
+### کلیک ۴ — صبر
+۳ تا ۵ دقیقه صبر کن. بعد این آدرس رو باز کن:
+
+**https://crypto-signal-bot-8i1q.onrender.com/**
+
+---
+
+## ✅ چطوری بفهمم درست شد؟
+
+اگه این رو دیدی → **کد جدید بالاست**:
 ```json
 {
   "version": "1h-master-2026.12.01",
@@ -33,65 +43,61 @@ https://crypto-signal-bot-8i1q.onrender.com/
 }
 ```
 
-اگر `version` را دیدی → **کد جدید بالاست**. اگر فقط `"bot":"running"` دیدی → هنوز قدیمی است.
+اگه هنوز این رو دیدی → **دیپلوی نشده**:
+```json
+{"bot":"running","message":"Crypto Signal Bot is active 24/7"}
+```
+
+> **`startCommand` رو دیگه لازم نیست عوض کنی.** `render.yaml` و `Procfile` هر دو الان gunicorn دارند — Render با اولین دیپلوی از ریپو، خودش درست می‌خونه.
 
 ---
 
-## قدم آخر: روشن کردن انتشار
+# 🟢 قدم آخر — روشن کردن انتشار (فقط بعد از دیدن `version`)
 
-بعد از اینکه `version` را دیدی، برو به:
+### الف) بات رو دوباره به کانال اضافه کن
+توی تلگرام → کانال **JASHUVA** → تنظیمات → **Administrators** → **Add Administrator** → `@shadowdiscovey_bot` → تیک **Post Messages** → **Save**
 
-**Settings → Environment → Add Environment Variable**
+### ب) کلید را ست کن
+Render → سرویس → تب **Environment** → **Add Environment Variable**:
 
 | Key | Value |
 |---|---|
 | `PUBLISH_ENABLED` | `true` |
 
-**Save** → **Manual Deploy** (بدون پاک کردن کش این بار).
-
-**مهم:** قبل از این کار بات را در کانال JASHUVA ادمین کن (با دسترسی ارسال پیام)، وگرنه ارسال خطا می‌دهد.
+**Save Changes** → **Manual Deploy** (این بار **بدون** پاک کردن کش).
 
 ---
 
-## راه ۲: با API (اگر کلید API داری)
+# 🔴 راه ۲ — اگه Render کاملاً خرابه
 
-اگر از https://dashboard.render.com/u/settings#api-keys یک کلید API گرفتی، این را اجرا کن:
+## گزینه الف: سرور جدید Render (سریع، ۳ دقیقه)
 
-```bash
-export RENDER_API_KEY=rnd_xxxxxxxxxxxx
-export SERVICE_ID=srv-xxxxxxxxxxxx   # از URL سرویس در داشبورد
+1. https://dashboard.render.com/select-repo?type=web
+2. ریپازیتوری `jashbot` رو انتخاب کن → **Connect**
+3. تنظیمات:
+   - **Name:** `jashbot-v2`
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `gunicorn wsgi:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT`
+   - **Plan:** Free
+4. **Environment Variables:**
+   ```
+   TELEGRAM_BOT_TOKEN = 8763890105:AAGbAQgr75k_kIGU7qgKrdNNo9aPFcqqtC8
+   TELEGRAM_CHANNEL_ID = -1004299198991
+   PUBLISH_ENABLED = true
+   ```
+5. **Create Web Service**
 
-# ۱. اصلاح Start Command
-curl -X PATCH "https://api.render.com/v1/services/$SERVICE_ID" \
-  -H "Authorization: Bearer $RENDER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"serviceDetails":{"envSpecificDetails":{"buildCommand":"pip install -r requirements.txt","startCommand":"gunicorn wsgi:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT"}}}'
+آدرس جدیدت می‌شه `https://jashbot-v2.onrender.com`.
 
-# ۲. تریگر دیپلوی
-curl -X POST "https://api.render.com/v1/services/$SERVICE_ID/deploys" \
-  -H "Authorization: Bearer $RENDER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"clearCache":"clear"}'
+## گزینه ب: Railway (همون ۳ دقیقه)
 
-# ۳. ست کردن PUBLISH_ENABLED
-curl -X PUT "https://api.render.com/v1/services/$SERVICE_ID/env-vars" \
-  -H "Authorization: Bearer $RENDER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '[{"key":"PUBLISH_ENABLED","value":"true"}]'
-```
+1. https://railway.app/new → **Deploy from GitHub repo** → `jashbot`
+2. Railway خودش `Procfile` رو می‌خونه — هیچ تنظیمی لازم نیست
+3. تب **Variables** → همون سه متغیر بالا رو اضافه کن
+4. تب **Settings** → **Generate Domain**
 
 ---
 
-## راه ۳: دیپلوی روی سرور دیگر (اگر Render را رها کردی)
+# ⚠️ نکته مهم درباره «بررسی خودکار»
 
-بات به `PORT` گوش می‌دهد و با گانیکورن اجرا می‌شود، پس روی هر سرویسی کار می‌کند:
-- **Railway** → Deploy from GitHub، همان `Procfile` اجرا می‌شود
-- **Koyeb** → Docker یا buildpack پایتون
-- **VPS** → `pip install -r requirements.txt && gunicorn wsgi:app --bind 0.0.0.0:8080`
-
-متغیرهای محیطی لازم:
-```
-TELEGRAM_BOT_TOKEN=8763890105:AAGbAQgr75k_kIGU7qgKrdNNo9aPFcqqtC8
-TELEGRAM_CHANNEL_ID=-1004299198991
-PUBLISH_ENABLED=true
-```
+هر وقت خواستی چک کنی بات زنده است یا نه، فقط این آدرس رو باز کن و دنبال `"version"` بگرد. اگه نبود، یعنی دیپلوی جدید نیست.
